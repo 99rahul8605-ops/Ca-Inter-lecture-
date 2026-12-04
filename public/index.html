@@ -1087,7 +1087,32 @@ function securePersonalFetch(url, options) {
   var webApp = window.Telegram && window.Telegram.WebApp;
   if (webApp && webApp.initData) headers.set('x-tg-init-data', webApp.initData);
   opts.headers = headers;
-  return fetch(url, opts);
+  return fetch(url, opts).then(function (r) {
+    if (r.status === 401) _handleSessionExpired();
+    return r;
+  });
+}
+
+// ── Stale-session recovery ────────────────────────────────────────────────────
+// A 401 here always means getVerifiedWebAppUser() rejected the Telegram
+// initData — missing, tampered, or (the common real-world case) >24h old
+// because the Mini App was left open/suspended in the background a long time.
+// A page reload gets a fresh initData snapshot from Telegram and usually
+// fixes it silently. Only if that doesn't help (genuinely opened outside
+// Telegram, or a real BOT_TOKEN mismatch) do we stop looping and show the
+// user a plain Hinglish instruction instead of the raw "Unauthorized" text.
+var _sessionExpiredHandled = false;
+function _handleSessionExpired() {
+  if (_sessionExpiredHandled) return; // multiple parallel requests can all 401 at once — only react once
+  _sessionExpiredHandled = true;
+  var last = Number(sessionStorage.getItem('edubot_last_auth_reload') || 0);
+  if (Date.now() - last > 15000) {
+    sessionStorage.setItem('edubot_last_auth_reload', String(Date.now()));
+    toast('Session refresh ho rahi hai...', 'error');
+    setTimeout(function () { location.reload(); }, 1200);
+  } else {
+    toast('Unauthorized — bot ko Telegram se dobara open karo.', 'error');
+  }
 }
 
 var tg = window.Telegram && window.Telegram.WebApp;
@@ -2494,6 +2519,7 @@ async function apiFetch(url, method, body) {
   try {
     var r = await fetch(url, opts);
     clearTimeout(timer);
+    if (r.status === 401) { _handleSessionExpired(); throw new Error('Session expired'); }
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   } catch(e) {
