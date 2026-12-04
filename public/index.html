@@ -378,6 +378,8 @@ body.ready{transition:none}
   padding:24px;text-align:center;
 }
 #forceJoinGate.hidden{display:none}
+#notTelegramGate{position:fixed;inset:0;background:var(--bg);z-index:999999;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
+#notTelegramGate.hidden{display:none}
 .fj-logo{width:72px;height:72px;background:linear-gradient(135deg,#4f8ef7,#7c5cbf);border-radius:18px;display:flex;align-items:center;justify-content:center;font-size:34px;margin:0 auto 20px;box-shadow:0 8px 24px rgba(79,142,247,0.35)}
 .fj-title{font-size:20px;font-weight:700;margin-bottom:8px}
 .fj-sub{font-size:13px;color:var(--text2);line-height:1.6;margin-bottom:24px;max-width:320px}
@@ -469,6 +471,16 @@ body.ready{transition:none}
       📩 Contact Support
     </button>
   </div>
+</div>
+
+<!-- NOT-TELEGRAM GATE (shown instead of the app if opened outside the Telegram Mini App) -->
+<div id="notTelegramGate" class="hidden">
+  <div class="fj-logo">📱</div>
+  <div class="fj-title">Open in Telegram</div>
+  <div class="fj-sub">Yeh app sirf Telegram ke andar Mini App ke roop me kaam karta hai. Seedha browser me nahi khulega — neeche button se bot kholo.</div>
+  <button class="fj-verify-btn" id="ntOpenBtn" onclick="_openInTelegram()">
+    <i class="ti ti-brand-telegram"></i> Open in Telegram
+  </button>
 </div>
 
 <!-- FORCE JOIN GATE (shown before app if user hasn't joined required channels) -->
@@ -1165,6 +1177,30 @@ if (tg) {
     var nav = document.querySelector('.bottom-nav');
     if (nav) nav.style.transform = 'translateZ(0)';
   });
+}
+
+// ── Outside-Telegram Gate ──────────────────────────────────────────────────────
+// telegram-web-app.js defines window.Telegram.WebApp even when the page is
+// opened directly in a plain browser tab — only a real initData string tells
+// us this is an actual Telegram Mini App session (Telegram always injects it
+// when the app is launched from a bot button / menu / deep link).
+var _isInsideTelegram = !!(tg && tg.initData);
+async function _openInTelegram() {
+  var botUsername = window._botUsername;
+  if (!botUsername) {
+    try {
+      var cfg = await (await fetch('/api/config')).json();
+      botUsername = cfg.botUsername || '';
+      if (botUsername) window._botUsername = botUsername;
+    } catch (e) {}
+  }
+  window.location.href = botUsername ? ('https://t.me/' + botUsername) : 'https://telegram.org/';
+}
+if (!_isInsideTelegram) {
+  var _ntGate = document.getElementById('notTelegramGate');
+  if (_ntGate) _ntGate.classList.remove('hidden');
+  // Warm the bot-username lookup so the button is instant on first tap.
+  fetch('/api/config').then(function(r){return r.json();}).then(function(cfg){ if (cfg.botUsername) window._botUsername = cfg.botUsername; }).catch(function(){});
 }
 
 var batches = [];
@@ -5185,7 +5221,7 @@ async function init() {
   var giveawayShown = await maybeShowGiveawayAd();
   if (!giveawayShown && !_adsPaused) maybeShowAdsFreeAd();
 }
-init();
+if (_isInsideTelegram) init(); // outside Telegram, notTelegramGate is already shown and nothing else should run
 
 </script>
 <script>
