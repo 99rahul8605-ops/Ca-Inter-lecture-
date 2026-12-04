@@ -378,8 +378,6 @@ body.ready{transition:none}
   padding:24px;text-align:center;
 }
 #forceJoinGate.hidden{display:none}
-#notTelegramGate{position:fixed;inset:0;background:var(--bg);z-index:999999;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
-#notTelegramGate.hidden{display:none}
 .fj-logo{width:72px;height:72px;background:linear-gradient(135deg,#4f8ef7,#7c5cbf);border-radius:18px;display:flex;align-items:center;justify-content:center;font-size:34px;margin:0 auto 20px;box-shadow:0 8px 24px rgba(79,142,247,0.35)}
 .fj-title{font-size:20px;font-weight:700;margin-bottom:8px}
 .fj-sub{font-size:13px;color:var(--text2);line-height:1.6;margin-bottom:24px;max-width:320px}
@@ -471,16 +469,6 @@ body.ready{transition:none}
       📩 Contact Support
     </button>
   </div>
-</div>
-
-<!-- NOT-TELEGRAM GATE (shown instead of the app if opened outside the Telegram Mini App) -->
-<div id="notTelegramGate" class="hidden">
-  <div class="fj-logo">📱</div>
-  <div class="fj-title">Open in Telegram</div>
-  <div class="fj-sub">Yeh app sirf Telegram ke andar Mini App ke roop me kaam karta hai. Seedha browser me nahi khulega — neeche button se bot kholo.</div>
-  <button class="fj-verify-btn" id="ntOpenBtn" onclick="_openInTelegram()">
-    <i class="ti ti-brand-telegram"></i> Open in Telegram
-  </button>
 </div>
 
 <!-- FORCE JOIN GATE (shown before app if user hasn't joined required channels) -->
@@ -1099,32 +1087,7 @@ function securePersonalFetch(url, options) {
   var webApp = window.Telegram && window.Telegram.WebApp;
   if (webApp && webApp.initData) headers.set('x-tg-init-data', webApp.initData);
   opts.headers = headers;
-  return fetch(url, opts).then(function (r) {
-    if (r.status === 401) _handleSessionExpired();
-    return r;
-  });
-}
-
-// ── Stale-session recovery ────────────────────────────────────────────────────
-// A 401 here always means getVerifiedWebAppUser() rejected the Telegram
-// initData — missing, tampered, or (the common real-world case) >24h old
-// because the Mini App was left open/suspended in the background a long time.
-// A page reload gets a fresh initData snapshot from Telegram and usually
-// fixes it silently. Only if that doesn't help (genuinely opened outside
-// Telegram, or a real BOT_TOKEN mismatch) do we stop looping and show the
-// user a plain Hinglish instruction instead of the raw "Unauthorized" text.
-var _sessionExpiredHandled = false;
-function _handleSessionExpired() {
-  if (_sessionExpiredHandled) return; // multiple parallel requests can all 401 at once — only react once
-  _sessionExpiredHandled = true;
-  var last = Number(sessionStorage.getItem('edubot_last_auth_reload') || 0);
-  if (Date.now() - last > 15000) {
-    sessionStorage.setItem('edubot_last_auth_reload', String(Date.now()));
-    toast('Session refresh ho rahi hai...', 'error');
-    setTimeout(function () { location.reload(); }, 1200);
-  } else {
-    toast('Unauthorized — bot ko Telegram se dobara open karo.', 'error');
-  }
+  return fetch(url, opts);
 }
 
 var tg = window.Telegram && window.Telegram.WebApp;
@@ -1177,30 +1140,6 @@ if (tg) {
     var nav = document.querySelector('.bottom-nav');
     if (nav) nav.style.transform = 'translateZ(0)';
   });
-}
-
-// ── Outside-Telegram Gate ──────────────────────────────────────────────────────
-// telegram-web-app.js defines window.Telegram.WebApp even when the page is
-// opened directly in a plain browser tab — only a real initData string tells
-// us this is an actual Telegram Mini App session (Telegram always injects it
-// when the app is launched from a bot button / menu / deep link).
-var _isInsideTelegram = !!(tg && tg.initData);
-async function _openInTelegram() {
-  var botUsername = window._botUsername;
-  if (!botUsername) {
-    try {
-      var cfg = await (await fetch('/api/config')).json();
-      botUsername = cfg.botUsername || '';
-      if (botUsername) window._botUsername = botUsername;
-    } catch (e) {}
-  }
-  window.location.href = botUsername ? ('https://t.me/' + botUsername) : 'https://telegram.org/';
-}
-if (!_isInsideTelegram) {
-  var _ntGate = document.getElementById('notTelegramGate');
-  if (_ntGate) _ntGate.classList.remove('hidden');
-  // Warm the bot-username lookup so the button is instant on first tap.
-  fetch('/api/config').then(function(r){return r.json();}).then(function(cfg){ if (cfg.botUsername) window._botUsername = cfg.botUsername; }).catch(function(){});
 }
 
 var batches = [];
@@ -2555,7 +2494,6 @@ async function apiFetch(url, method, body) {
   try {
     var r = await fetch(url, opts);
     clearTimeout(timer);
-    if (r.status === 401) { _handleSessionExpired(); throw new Error('Session expired'); }
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   } catch(e) {
@@ -4113,18 +4051,6 @@ var _adWatching = false; // prevent double-click while ad loads
 var _watchedLectures = {};       // lectureId -> true, populated from the server
 var _watchedLecturesLoaded = false;
 
-// ── New-User Grace Period ─────────────────────────────────────────────────────
-// New users used to hit the force-join wall (and the daily-access ad wall)
-// before they'd even seen one lecture — too many channels to join up front,
-// so they'd just leave. Now: the first FREE_LECTURE_LIMIT distinct lectures
-// are free of BOTH gates. From the next new lecture onward (the 3rd one),
-// both the force-join check and the daily-access check apply as normal.
-// Re-opening a lecture already counted here never re-triggers the gate.
-var FREE_LECTURE_LIMIT = 2;
-function _withinFreeLectureTrial() {
-  return Object.keys(_watchedLectures).length < FREE_LECTURE_LIMIT;
-}
-
 async function _loadWatchedLectures() {
   var uid = getUserId();
   if (!uid) return;
@@ -4172,32 +4098,6 @@ function _syncWatchedToServer(lid, watched) {
 }
 
 // Called automatically when the user taps the actual "Lecture" open button
-// Called by the "Lecture" button (real lecture lists, not the Demo popup —
-// demos stay free previews as before). First FREE_LECTURE_LIMIT new lectures
-// open straight away; from the 3rd new one onward this requires force-join
-// + daily access first, same as the existing premium-batch gate pattern.
-async function handleLectureOpen(lid) {
-  var lecture = _popupLectures[lid];
-  if (!lecture || !lecture.link) return;
-
-  var isNewOpen = !isLectureWatched(lid);
-  if (isNewOpen && !_withinFreeLectureTrial() && !canBypassRestrictions()) {
-    var joined = await checkForceJoin();
-    if (!joined) {
-      toast('Pehle required group(s) join karke verify karo, phir lecture khulega.', 'error');
-      return;
-    }
-    if (!hasAccess()) {
-      toast('Is lecture ke liye daily access lena hoga — Access tab me ja kar ad dekho.', 'error');
-      switchNavTab('access');
-      return;
-    }
-  }
-
-  markLectureWatched(lid);
-  openLecLink(lecture.link, 'lecture');
-}
-
 function markLectureWatched(lid) {
   if (!lid || _watchedLectures[lid]) return; // already marked — no-op, avoids pointless re-render/request
   _watchedLectures[lid] = true;
@@ -4240,7 +4140,7 @@ function _lecRowHtml(l, i) {
     ? '<div style="margin-top:6px"><span class="coming-soon-badge">🔜 Coming Soon</span></div>'
     : `<div class="lec-mini-btns">
         ${l.isDemo ? '<span class="demo-badge" style="margin-right:4px">DEMO</span>' : ''}
-        ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${l._id}" onclick="handleLectureOpen(this.dataset.lid)"><i class="ti ti-player-play-filled"></i> Lecture</button>` : ''}
+        ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${l._id}" onclick="markLectureWatched(this.dataset.lid);openLecLink(_popupLectures[this.dataset.lid].link,'lecture')"><i class="ti ti-player-play-filled"></i> Lecture</button>` : ''}
         ${l.notes ? `<button class="lec-mini-btn lec-mini-notes" data-lid="${l._id}" onclick="openLecLink(_popupLectures[this.dataset.lid].notes,'notes')"><i class="ti ti-notes"></i> Notes</button>` : ''}
       </div>`;
   return `
@@ -4894,10 +4794,6 @@ async function checkForceJoin() {
   // Check if force join is required from config (already fetched in checkAdminAccess)
   if (!_fjRequired) return true;
 
-  // Grace period: new users skip the gate until they've opened their first
-  // couple of lectures (see FREE_LECTURE_LIMIT above).
-  if (_withinFreeLectureTrial()) return true;
-
   var userId = getUserId();
   if (!userId) {
     // Not in Telegram context — skip gate (will fail auth anyway)
@@ -5171,7 +5067,7 @@ async function reportDeviceFingerprint() {
 
 async function init() {
   initTheme();
-  await _loadWatchedLectures(); // must resolve before checkForceJoin() below, which relies on the watched count to decide the grace period
+  _loadWatchedLectures();
   _animateVsBar();
   await checkAdminAccess();
 
@@ -5221,7 +5117,7 @@ async function init() {
   var giveawayShown = await maybeShowGiveawayAd();
   if (!giveawayShown && !_adsPaused) maybeShowAdsFreeAd();
 }
-if (_isInsideTelegram) init(); // outside Telegram, notTelegramGate is already shown and nothing else should run
+init();
 
 </script>
 <script>
