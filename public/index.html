@@ -5,6 +5,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>EduBot</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+// Debug recorder: remembers every fetch (path only, no query string) and every error from
+// page start, so a user stuck on the splash can copy a report for support. Passive — it
+// returns the original promises untouched and never changes app behaviour.
+window._dbg = { net: [], errs: [], t0: Date.now() };
+(function () {
+  var D = window._dbg;
+  function addErr(m) { m = String(m).slice(0, 220); if (D.errs.length >= 25) D.errs.shift(); D.errs.push(Math.round((Date.now() - D.t0) / 1000) + 's ' + m); }
+  D.addErr = addErr;
+  var of = window.fetch;
+  if (of) window.fetch = function (u) {
+    var path = '';
+    try { path = (typeof u === 'string' ? u : (u && u.url) || '').replace(/^https?:\/\/[^\/]+/, '').split('?')[0]; } catch (e) {}
+    var rec = { u: path, t: Date.now(), s: 'pending' };
+    D.net.push(rec); if (D.net.length > 60) D.net.shift();
+    var p = of.apply(this, arguments);
+    p.then(function (r) { rec.s = r.status; rec.ms = Date.now() - rec.t; },
+           function (e) { rec.s = 'ERR ' + ((e && e.name) || ''); rec.ms = Date.now() - rec.t; });
+    return p;
+  };
+  window.addEventListener('error', function (e) { addErr('JS error: ' + e.message + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno); });
+  window.addEventListener('unhandledrejection', function (e) { addErr('Unhandled: ' + ((e.reason && (e.reason.message || e.reason)) || '')); });
+  var ce = console.error;
+  console.error = function () { try { addErr(Array.prototype.slice.call(arguments).map(function (a) { return (a && a.message) || a; }).join(' ')); } catch (e) {} return ce.apply(console, arguments); };
+})();
+</script>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <!-- The selected ad SDK (AdsGram or Monetag) loads dynamically after /api/config. -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.44.0/tabler-icons.min.css">
@@ -5195,10 +5221,72 @@ async function reportDeviceFingerprint() {
 // in the background and can NEVER hold the splash — previously those were awaited
 // serially inside this function, so one blocked ad host or stalled request kept
 // users on "Verifying" forever.
+// ── Splash diagnostics ────────────────────────────────────────────────────────
+// Records which startup step is currently running. If the splash is still up after
+// 8s, it shows that step name + elapsed time and a Retry button, so a user who is
+// stuck can send a screenshot that says exactly which request is hanging.
+var _vsStep = 'start', _vsT0 = Date.now(), _vsTimes = [];
+function _vsMark(name) {
+  var now = Date.now();
+  if (_vsStep) _vsTimes.push(_vsStep + ' ' + (now - _vsT0) + 'ms');
+  _vsStep = name; _vsT0 = now;
+}
+function _vsReport() {
+  var D = window._dbg || { net: [], errs: [] }, L = [];
+  var w = window.Telegram && window.Telegram.WebApp, uid = '';
+  try { uid = getUserId(); } catch (e) {}
+  L.push('EduBot debug report');
+  L.push('user: ' + uid + ' | step: ' + _vsStep + ' (' + Math.round((Date.now() - _vsT0) / 1000) + 's) | total: ' + Math.round((Date.now() - D.t0) / 1000) + 's');
+  L.push('online: ' + navigator.onLine + ' | tg: ' + (w ? (w.platform + ' v' + w.version) : 'none'));
+  var c = navigator.connection; if (c) L.push('net: ' + (c.effectiveType || '') + ' rtt=' + (c.rtt || '') + ' down=' + (c.downlink || ''));
+  L.push('timings: ' + (_vsTimes.join(' | ') || '-'));
+  L.push('requests:');
+  D.net.slice(-14).forEach(function (r) { L.push('  ' + r.u + ' → ' + r.s + ' ' + (r.ms != null ? r.ms + 'ms' : (Math.round((Date.now() - r.t) / 1000) + 's waiting'))); });
+  L.push('errors:');
+  (D.errs.length ? D.errs.slice(-8) : ['none']).forEach(function (e) { L.push('  ' + e); });
+  L.push('ua: ' + navigator.userAgent);
+  return L.join('\n');
+}
+function _vsCopyReport(btn) {
+  var text = _vsReport(), ok = false;
+  try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text); ok = true; } } catch (e) {}
+  if (!ok) {
+    var ta = document.getElementById('vsRepTa');
+    if (!ta) { ta = document.createElement('textarea'); ta.id = 'vsRepTa'; ta.readOnly = true; ta.style.cssText = 'width:260px;height:110px;margin-top:8px;font-size:10px;background:var(--surface2);color:var(--text);border:1px solid var(--accent);border-radius:8px;padding:6px'; btn.parentNode.appendChild(ta); }
+    ta.value = text; ta.focus(); ta.select();
+    try { ok = document.execCommand('copy'); } catch (e) {}
+  }
+  btn.textContent = ok ? '✅ Copied — Contact Support ko bhejo' : 'Select & copy the text below';
+}
+(function _vsSlowWatch() {
+  setTimeout(function () {
+    var el = document.getElementById('verifyingScreen');
+    if (!el || el.classList.contains('vs-gone') || el.classList.contains('vs-hide')) return;
+    var box = document.createElement('div');
+    box.id = 'vsSlow';
+    box.style.cssText = 'margin-top:16px;text-align:center;font-size:11px;color:var(--text3);max-width:300px';
+    box.innerHTML = '<div id="vsSlowTxt"></div><div style="margin-top:8px">' +
+      '<button onclick="location.reload()" style="background:transparent;border:1px solid var(--accent);color:var(--accent);padding:6px 14px;border-radius:14px;font-size:12px;margin-right:6px">Retry</button>' +
+      '<button onclick="_vsCopyReport(this)" style="background:transparent;border:1px solid var(--text3);color:var(--text2);padding:6px 14px;border-radius:14px;font-size:12px">Copy error details</button></div>' +
+      '<div style="margin-top:6px;font-size:10px">Atka rahe to "Copy error details" dabake Contact Support ko bhejo</div>';
+    el.appendChild(box);
+    var txt = box.querySelector('#vsSlowTxt');
+    (function tick() {
+      if (el.classList.contains('vs-gone') || el.classList.contains('vs-hide')) { box.remove(); return; }
+      var D = window._dbg || { net: [], errs: [] };
+      var pend = D.net.filter(function (r) { return r.s === 'pending'; }).slice(-2).map(function (r) { return r.u + ' (' + Math.round((Date.now() - r.t) / 1000) + 's)'; });
+      var last = D.errs.length ? D.errs[D.errs.length - 1] : '';
+      txt.textContent = 'Slow · step: ' + _vsStep + (pend.length ? ' · waiting: ' + pend.join(', ') : '') + (last ? ' · ' + last.slice(0, 70) : '');
+      setTimeout(tick, 1000);
+    })();
+  }, 6000);
+})();
+
 async function init() {
   try {
     initTheme();
     _animateVsBar();
+    _vsMark('config+watched');
 
     // Independent of each other → run in parallel.
     await Promise.all([
@@ -5207,6 +5295,7 @@ async function init() {
     ]);
 
     // Access gates: either one shows its own full-screen gate; the splash goes away in finally.
+    _vsMark('maintenance+ban');
     var gates = await Promise.all([checkMaintenanceMode(), checkBanStatus()]);
     if (gates[0] || gates[1]) return;
 
@@ -5217,9 +5306,11 @@ async function init() {
     var adsFreeStatus = canBypassRestrictions() ? Promise.resolve() : loadAdsFreeStatus();
     _startAdsPipeline(adsFreeStatus); // background — deliberately NOT awaited
 
+    _vsMark('force-join');
     var passed = await checkForceJoin();
     if (!passed) return;
 
+    _vsMark('home data (batches/access/rewards)');
     await Promise.all([load(), loadAccess(), loadAnnouncements(), loadRewardsSummary(), adsFreeStatus]);
     var dot = document.getElementById('accessDot');
     if (dot) dot.style.background = hasAccess() ? 'var(--green)' : 'var(--red)';
@@ -5234,6 +5325,7 @@ async function init() {
   } catch (e) {
     console.error('init() failed:', e);
   } finally {
+    _vsMark('done'); console.log('startup timings:', _vsTimes.join(' | '));
     _hideVS(); // runs on every path: success, gate shown, early return, or error
   }
 
