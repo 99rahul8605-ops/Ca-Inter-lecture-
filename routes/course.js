@@ -227,61 +227,22 @@ router.delete('/admins/:uid', verifyOwner, (req, res) => {
   res.json({ success: true });
 });
 
-// ── Helper: strip raw lecture file codes from frontend payloads ───────────────
-// Never expose Telegram file codes (`link` / `notes`) in batch API responses.
-// The frontend only needs boolean flags (`hasLink`, `hasNotes`) and delivers
-// files server-side via lecture ID. When `hideLocked` is true (non-demo items in
-// a locked premium batch), even the boolean flags stay false.
-function stripLectureCodes(b, { hideLocked = false } = {}) {
-  const plain = typeof b?.toObject === "function" ? b.toObject() : b;
-  const mapLecture = (l) => {
-    const unlocked = !hideLocked || !!l.isDemo;
-    const { link, notes, ...rest } = l;
-    return {
-      ...rest,
-      hasLink: unlocked && Boolean(link),
-      hasNotes: unlocked && Boolean(notes),
-    };
-  };
+// ── Helper: strip premium links ───────────────────────────────────────────────
+function stripPremiumLinks(b) {
   return {
-    ...plain,
-    subjects: (plain.subjects || []).map(s => ({
+    ...b,
+    subjects: (b.subjects||[]).map(s => ({
       ...s,
-      chapters: (s.chapters || []).map(c => ({
+      chapters: (s.chapters||[]).map(c => ({
         ...c,
-        lectures: (c.lectures || []).map(mapLecture),
-        units: (c.units || []).map(u => ({
+        lectures: (c.lectures||[]).map(l => ({ ...l, link: l.isDemo ? l.link : '', notes: l.isDemo ? l.notes : '' })),
+        units: (c.units||[]).map(u => ({
           ...u,
-          lectures: (u.lectures || []).map(mapLecture)
+          lectures: (u.lectures||[]).map(l => ({ ...l, link: l.isDemo ? l.link : '', notes: l.isDemo ? l.notes : '' }))
         }))
       }))
     }))
   };
-}
-
-function findLectureById(lectureId) {
-  const lid = String(lectureId || "");
-  if (!lid) return null;
-  const all = db.batch.getAll();
-  for (const batch of all) {
-    for (const subject of (batch.subjects || [])) {
-      for (const chapter of (subject.chapters || [])) {
-        for (const lecture of (chapter.lectures || [])) {
-          if (String(lecture._id) === lid) {
-            return { batch, subject, chapter, unit: null, lecture };
-          }
-        }
-        for (const unit of (chapter.units || [])) {
-          for (const lecture of (unit.lectures || [])) {
-            if (String(lecture._id) === lid) {
-              return { batch, subject, chapter, unit, lecture };
-            }
-          }
-        }
-      }
-    }
-  }
-  return null;
 }
 
 // ── Helper: does this user have access to a premium batch? ───────────────────
@@ -362,6 +323,26 @@ async function autoAddLecture({ batchId, subjectId, chapterId, unitId, name, lin
   }
 
   return newLec._id;
+}
+
+// Find the earliest existing video lecture without notes in the selected chapter/unit.
+// Returned object is only a snapshot; the caller must pass its ID to autoSetLectureNotes.
+function autoFindFirstMissingNotes({ batchId, subjectId, chapterId, unitId }) {
+  const batchData = db.batch.getOne(batchId);
+  if (!batchData) throw new Error('Batch not found');
+  const subj = (batchData.subjects || []).find(s => String(s._id) === String(subjectId));
+  if (!subj) throw new Error('Subject not found');
+  const chap = (subj.chapters || []).find(c => String(c._id) === String(chapterId));
+  if (!chap) throw new Error('Chapter not found');
+  const unit = unitId ? (chap.units || []).find(u => String(u._id) === String(unitId)) : null;
+  if (unitId && !unit) throw new Error('Unit not found');
+  const lectures = (unit ? unit.lectures : chap.lectures) || [];
+  const ordered = lectures.map((lecture, index) => ({ lecture, index }))
+    .sort((a, b) => (Number(a.lecture.order ?? a.index) - Number(b.lecture.order ?? b.index)) || a.index - b.index);
+  const target = ordered.find(({ lecture }) => String(lecture.link || '').trim() && !String(lecture.notes || '').trim());
+  if (!target) return null;
+  return { lectureId: String(target.lecture._id), lectureName: target.lecture.name || 'Lecture ' + (target.index + 1),
+    lectureNumber: target.index + 1, totalLectures: lectures.length };
 }
 
 // Attaches a notes link to an ALREADY-EXISTING lecture (found by id), instead
@@ -448,47 +429,40 @@ async function autoDeleteLecture({ batchId, subjectId, chapterId, unitId, lectur
 
 router.get("/batches", async (req, res) => {
   try {
-    // Everyone reads from SQLite. Lecture file codes (`link` / `notes`) are
-    // stripped from all batch responses so they never appear in network payloads.
+    // Everyone reads from SQLite — it's the source of truth for reads (see
+    // the strategy note at the top of sqlite-manager.js), and every batch
+    // write endpoint below calls db.batch.upsert() right alongside its Mongo
+    // write, so SQLite is never stale. Admin used to read fresh from MongoDB
+    // directly here "to be safe", but that just made the admin panel's most
+    // basic screen depend on Mongo being reachable for no real benefit — a
+    // MongoDB hiccup (network blip, Atlas cluster asleep, etc.) broke the
+    // whole batches list for admin while everyone else's SQLite-backed app
+    // kept working fine. Admin gets the FULL unstripped data (no premium
+    // filtering); everyone else gets premium links stripped unless they have access.
     const admin = isAdminRequest(req);
     const batches = db.batch.getAll();
-    if (admin) return res.json(batches.map(b => stripLectureCodes(b)));
+    if (admin) return res.json(batches);
 
     const userId = getRequestUserId(req);
-    res.json(batches.filter(b => b.isPublic === true).map(b => {
-      const locked = b.isPremium && !hasPremiumAccess(userId, b);
-      return sanitizeBatchForUser(stripLectureCodes(b, { hideLocked: locked }), userId);
-    }));
+    res.json(batches.filter(b => b.isPublic === true).map(b => sanitizeBatchForUser(!b.isPremium || hasPremiumAccess(userId, b) ? b : stripPremiumLinks(b), userId)));
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
 router.get("/batches/:bid", async (req, res) => {
   try {
+    // Same reasoning as GET /batches above — read from SQLite always, admin
+    // included. Every write path keeps SQLite in sync via db.batch.upsert(),
+    // so there's no freshness to gain from hitting MongoDB here, only a
+    // needless dependency on it being reachable.
     const admin = isAdminRequest(req);
     const b = db.batch.getOne(req.params.bid);
     if (!b) return res.status(404).json({ error: "Not found" });
-    if (admin) return res.json(stripLectureCodes(b));
+    if (admin) return res.json(b);
     if (b.isPublic !== true) return res.status(404).json({ error: 'Not found' });
 
     const userId = getRequestUserId(req);
     const userHasAccess = hasPremiumAccess(userId, b);
-    res.json(sanitizeBatchForUser(stripLectureCodes(b, { hideLocked: b.isPremium && !userHasAccess }), userId));
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
-});
-
-// Admin-only endpoint to load a single lecture's raw link/notes for editing.
-router.get("/admin/lecture-raw/:bid/:sid/:cid/:lid", verifyAdmin, (req, res) => {
-  try {
-    const b = db.batch.getOne(req.params.bid);
-    const s = b && (b.subjects || []).find(x => String(x._id) === String(req.params.sid));
-    const c = s && (s.chapters || []).find(x => String(x._id) === String(req.params.cid));
-    if (!c) return res.status(404).json({ error: "Not found" });
-    const uid = req.query.unitId ? String(req.query.unitId) : "";
-    const u = uid ? (c.units || []).find(x => String(x._id) === uid) : null;
-    const list = uid ? (u && u.lectures) : c.lectures;
-    const lec = (list || []).find(x => String(x._id) === String(req.params.lid));
-    if (!lec) return res.status(404).json({ error: "Lecture not found" });
-    res.json({ _id: lec._id, name: lec.name, link: lec.link || "", notes: lec.notes || "", isDemo: !!lec.isDemo });
+    res.json(sanitizeBatchForUser(b.isPremium && !userHasAccess ? stripPremiumLinks(b) : b, userId));
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -508,7 +482,7 @@ router.post("/batches", verifyAdmin, async (req, res) => {
     // Write to MongoDB first (gets real _id)
     const batch = await Batch.create({ name: req.body.name, pic: req.body.pic||"", description: req.body.description||"", order: count, isPublic: false, isPremium: req.body.isPremium===true, premiumUsers: [], price: req.body.price ? Number(req.body.price) : 0, rewardEligible: req.body.rewardEligible !== false, redeemCost24h: (req.body.redeemCost24h !== undefined && req.body.redeemCost24h !== null) ? Number(req.body.redeemCost24h) : null, redeemCost7d: (req.body.redeemCost7d !== undefined && req.body.redeemCost7d !== null) ? Number(req.body.redeemCost7d) : null });
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -545,7 +519,7 @@ router.patch("/batches/:bid/edit", verifyAdmin, async (req, res) => {
     if (req.body.pic !== undefined) batch.pic = req.body.pic;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -609,7 +583,7 @@ router.post("/batches/:bid/subjects", verifyAdmin, async (req, res) => {
     batch.subjects.push({ name: req.body.name, icon: req.body.icon||"📚", color: req.body.color||"#4f8ef7", order: batch.subjects.length });
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -634,7 +608,7 @@ router.patch("/batches/:bid/subjects/:sid/edit", verifyAdmin, async (req, res) =
     if (req.body.color) subj.color = req.body.color;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -666,7 +640,7 @@ router.patch("/batches/:bid/subjects/:sid/move", verifyAdmin, async (req, res) =
     batch.subjects = reordered;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -690,7 +664,7 @@ router.post("/batches/:bid/subjects/:sid/copy-to", verifyAdmin, async (req, res)
     destBatch.subjects.push(clonedSubject);
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
-    res.json({ success: true, batch: stripLectureCodes(destBatch) });
+    res.json({ success: true, batch: destBatch });
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -704,7 +678,7 @@ router.post("/batches/:bid/subjects/:sid/chapters", verifyAdmin, async (req, res
     subj.chapters.push({ name: req.body.name, order: subj.chapters.length });
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -730,7 +704,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/edit", verifyAdmin, asyn
     if (req.body.comingSoon !== undefined) chap.comingSoon = req.body.comingSoon;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -750,7 +724,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/move", verifyAdmin, asyn
     subj.chapters = reordered;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -779,7 +753,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/copy-to", verifyAdmin, as
     destSubj.chapters.push(clonedChapter);
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
-    res.json({ success: true, batch: stripLectureCodes(destBatch) });
+    res.json({ success: true, batch: destBatch });
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -794,7 +768,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/units", verifyAdmin, asyn
     chap.units.push({ name: req.body.name, order: chap.units.length });
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -821,7 +795,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/edit", verify
     if (req.body.name) unit.name = req.body.name;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -836,7 +810,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/lectures", verifyAdmin, a
     chap.lectures.push({ name: req.body.name, link: req.body.link, notes: req.body.notes||"", order: chap.lectures.length, isDemo: req.body.isDemo===true });
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -867,7 +841,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/lectures/:lid/edit", ver
     if (req.body.isDemo !== undefined) lec.isDemo = req.body.isDemo;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -898,7 +872,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/lectures/:lid/copy-to", v
 
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
-    res.json({ success: true, batch: stripLectureCodes(destBatch) });
+    res.json({ success: true, batch: destBatch });
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -914,7 +888,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures", ver
     unit.lectures.push({ name: req.body.name, link: req.body.link, notes: req.body.notes||"", order: unit.lectures.length, isDemo: req.body.isDemo===true });
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -947,7 +921,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures/:lid
     if (req.body.isDemo !== undefined) lec.isDemo = req.body.isDemo;
     await batch.save();
     db.batch.upsert(batch.toObject());
-    res.json(stripLectureCodes(batch));
+    res.json(batch);
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -979,7 +953,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures/:lid/
 
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
-    res.json({ success: true, batch: stripLectureCodes(destBatch) });
+    res.json({ success: true, batch: destBatch });
   } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -1945,6 +1919,7 @@ router.post('/auto-lecture/stop', verifyPower('autoLecture'), async (req, res) =
 router.autoLectureSession = autoLectureSession;
 router.autoAddLecture = autoAddLecture;
 router.autoSetLectureNotes = autoSetLectureNotes;
+router.autoFindFirstMissingNotes = autoFindFirstMissingNotes;
 router.autoDeleteLecture = autoDeleteLecture;
 router.saveAutoSession = _saveAutoSession;
 
@@ -2122,5 +2097,3 @@ module.exports.hasAdminPower = hasAdminPower;
 module.exports.isAnyAdmin = isAnyAdmin;
 module.exports.ADMIN_POWER_DEFS = ADMIN_POWER_DEFS;
 module.exports.buildStatsSnapshot = buildStatsSnapshot;
-module.exports.findLectureById = findLectureById;
-module.exports.hasPremiumAccess = hasPremiumAccess;

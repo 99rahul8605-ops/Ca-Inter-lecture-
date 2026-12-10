@@ -82,16 +82,23 @@ CONTACT_LINK=
 # Monetag ad zone ID. The frontend loads the Monetag SDK with this zone via
 # /api/config instead of it being hardcoded in index.html, so it can be
 # changed here without touching frontend code.
+# Active ad provider: adsgram (default), monetag, or none.
+# Switch to monetag later to enable the existing Monetag ads again.
+AD_PROVIDER=adsgram
+# AdsGram rewarded ad block ID (editable without source-code changes).
+ADSGRAM_BLOCK_ID=57682
+# Retained for switching back to Monetag when needed.
 MONETAG_ZONE_ID=11502469
 
-# ── Storage backend ──────────────────────────────────────────────────────────
-# SQLite is ALWAYS the live primary database in this version.
-# MongoDB is used for non-blocking backup and empty-DB recovery.
-# Set SQLITE_PATH to a PERSISTENT location on your VPS / mounted disk.
-# Avoid temporary paths such as /tmp on production servers.
-# On Render without a persistent disk, SQLite is ephemeral and the Mongo backup
-# must be available to recover records after a restart/redeploy.
-# SQLITE_PATH=/data/bot_cache.db
+# ── Storage backend (optional — auto-detected sensible defaults) ────────────
+# SQLite is used as the primary store (fast local reads; MongoDB stays in sync
+# as a backup) UNLESS running on Render (auto-detected via RENDER_SERVICE_ID/
+# RENDER, since Render's disk is ephemeral) or USE_SQLITE is explicitly "false"
+# — in either case only MongoDB is used. You normally don't need to set
+# anything here on a regular VPS/EC2 box; only touch these if you want to
+# override the auto-detected path or force MongoDB-only mode.
+# USE_SQLITE=false
+# SQLITE_PATH=./bot_cache.db
 
 # ── Platform (usually set automatically by your host, not by you) ───────────
 PORT=3000

@@ -5,7 +5,7 @@
  * Strategy:
  *   READ  → SQLite (fast, local)
  *   WRITE → SQLite first, then MongoDB async (backup)
- *   STARTUP → restore from MongoDB only when local primary is empty
+ *   STARTUP → sync from MongoDB into SQLite
  */
 
 const BetterSqlite3 = require('better-sqlite3');
@@ -13,6 +13,7 @@ const path = require('path');
 
 // Render pe /tmp use karo (writable), VPS pe home directory
 const IS_RENDER = !!process.env.RENDER_SERVICE_ID || process.env.RENDER === 'true';
+const USE_SQLITE = !IS_RENDER && process.env.USE_SQLITE !== 'false';
 const DB_PATH = process.env.SQLITE_PATH || (IS_RENDER ? '/tmp/bot_cache.db' : path.join(__dirname, 'bot_cache.db'));
 let _db = null;
 
@@ -197,15 +198,6 @@ function _setupTables(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_bulk_batches_code ON bulk_batches(batch_code);
     CREATE INDEX IF NOT EXISTS idx_bulk_batches_user ON bulk_batches(user_id);
-
-    -- Durable retry queue. Enqueued in the SAME SQLite transaction as an
-    -- uploaded file/batch, so a Mongo outage cannot make a saved item vanish.
-    CREATE TABLE IF NOT EXISTS pending_lecture_backups (
-      kind       TEXT NOT NULL CHECK(kind IN ('file','batch')),
-      code       TEXT NOT NULL,
-      queued_at  INTEGER NOT NULL,
-      PRIMARY KEY (kind, code)
-    );
 
     -- Pending deletes
     CREATE TABLE IF NOT EXISTS pending_deletes (
@@ -554,7 +546,10 @@ async function syncFromMongo(mongoose) {
       const files = await FileRecord.find({}).lean();
       const upsertFile = db.prepare(`INSERT INTO file_records(id,code,file_id,file_unique_id,file_type,file_name,uploaded_by,expires_at,delivered_to,delivered_at,created_at,channel_msg_id)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT DO NOTHING`);
+        ON CONFLICT(id) DO UPDATE SET
+          code=excluded.code,file_id=excluded.file_id,file_unique_id=excluded.file_unique_id,delivered_to=excluded.delivered_to,delivered_at=excluded.delivered_at,channel_msg_id=excluded.channel_msg_id
+        ON CONFLICT(code) DO UPDATE SET
+          id=excluded.id,file_id=excluded.file_id,file_unique_id=excluded.file_unique_id,delivered_to=excluded.delivered_to,delivered_at=excluded.delivered_at,channel_msg_id=excluded.channel_msg_id`);
       let fileOk = 0, fileFail = 0;
       const fileTx = db.transaction(() => {
         for (const f of files) {
@@ -587,7 +582,10 @@ async function syncFromMongo(mongoose) {
       const bulks = await BulkBatch.find({}).lean();
       const upsertBulk = db.prepare(`INSERT INTO bulk_batches(id,batch_code,user_id,files,created_at)
         VALUES(?,?,?,?,?)
-        ON CONFLICT DO NOTHING`);
+        ON CONFLICT(id) DO UPDATE SET
+          batch_code=excluded.batch_code,files=excluded.files
+        ON CONFLICT(batch_code) DO UPDATE SET
+          id=excluded.id,files=excluded.files`);
       let bulkOk = 0, bulkFail = 0;
       const bulkTx = db.transaction(() => {
         for (const b of bulks) {
@@ -1364,14 +1362,9 @@ const autoLec = {
 
 const fileRecord = {
   create({ id, code, file_id, file_unique_id, file_type, file_name, uploaded_by, channel_msg_id }) {
-    const sqlite = getDb();
-    sqlite.transaction(() => {
-      sqlite.prepare(`INSERT INTO file_records(id,code,file_id,file_unique_id,file_type,file_name,uploaded_by,expires_at,delivered_to,created_at,channel_msg_id)
-        VALUES(?,?,?,?,?,?,?,NULL,'[]',?,?)`)
-        .run(id, code, file_id, file_unique_id||'', file_type, file_name||'file', uploaded_by||null, Date.now(), channel_msg_id||null);
-      sqlite.prepare(`INSERT INTO pending_lecture_backups(kind,code,queued_at) VALUES('file',?,?)
-        ON CONFLICT(kind,code) DO UPDATE SET queued_at=excluded.queued_at`).run(code, Date.now());
-    })();
+    getDb().prepare(`INSERT INTO file_records(id,code,file_id,file_unique_id,file_type,file_name,uploaded_by,expires_at,delivered_to,created_at,channel_msg_id)
+      VALUES(?,?,?,?,?,?,?,NULL,'[]',?,?)`)
+      .run(id, code, file_id, file_unique_id||'', file_type, file_name||'file', uploaded_by||null, Date.now(), channel_msg_id||null);
   },
   findByCode(code) {
     const r = getDb().prepare(`SELECT * FROM file_records WHERE code=? COLLATE NOCASE`).get(code);
@@ -1430,16 +1423,7 @@ const fileRecord = {
     return true;
   },
   deleteByCode(code, uploadedBy) {
-    const sqlite = getDb();
-    return sqlite.transaction(() => {
-      const row = sqlite.prepare(`SELECT code FROM file_records WHERE code=? COLLATE NOCASE AND uploaded_by=?`).get(code, uploadedBy);
-      if (!row) return false;
-      sqlite.prepare(`DELETE FROM file_records WHERE code=? COLLATE NOCASE AND uploaded_by=?`).run(code, uploadedBy);
-      // Tombstone: delete the Mongo backup eventually, even if offline now.
-      sqlite.prepare(`INSERT INTO pending_lecture_backups(kind,code,queued_at) VALUES('file',?,?)
-        ON CONFLICT(kind,code) DO UPDATE SET queued_at=excluded.queued_at`).run(row.code, Date.now());
-      return true;
-    })();
+    return getDb().prepare(`DELETE FROM file_records WHERE code=? COLLATE NOCASE AND uploaded_by=?`).run(code, uploadedBy).changes > 0;
   },
   // All records — /migrate needs both healthy rows and legacy rows that lost
   // channel_msg_id so it can attempt a safe storage-channel recovery.
@@ -1453,30 +1437,18 @@ const fileRecord = {
   },
   // Re-point a record at a fresh file_id (optionally correcting the stored name too).
   updateFileId(id, { file_id, file_name }) {
-    const sqlite = getDb();
-    sqlite.transaction(() => {
-      if (file_name !== undefined) {
-        sqlite.prepare(`UPDATE file_records SET file_id=?, file_name=? WHERE id=?`).run(file_id, file_name, id);
-      } else {
-        sqlite.prepare(`UPDATE file_records SET file_id=? WHERE id=?`).run(file_id, id);
-      }
-      const row = sqlite.prepare(`SELECT code FROM file_records WHERE id=?`).get(id);
-      if (row) sqlite.prepare(`INSERT INTO pending_lecture_backups(kind,code,queued_at) VALUES('file',?,?)
-        ON CONFLICT(kind,code) DO UPDATE SET queued_at=excluded.queued_at`).run(row.code, Date.now());
-    })();
+    if (file_name !== undefined) {
+      getDb().prepare(`UPDATE file_records SET file_id=?, file_name=? WHERE id=?`).run(file_id, file_name, id);
+    } else {
+      getDb().prepare(`UPDATE file_records SET file_id=? WHERE id=?`).run(file_id, id);
+    }
   },
   // Atomically persist the durable Telegram storage metadata refreshed/recovered
   // by /migrate. file_unique_id is stable across bot tokens and helps future
   // recovery when channel_msg_id is missing.
   updateStorageMeta(id, { file_id, file_unique_id, channel_msg_id }) {
-    const sqlite = getDb();
-    sqlite.transaction(() => {
-      sqlite.prepare(`UPDATE file_records SET file_id=?, file_unique_id=?, channel_msg_id=? WHERE id=?`)
-        .run(file_id, file_unique_id||'', channel_msg_id||null, id);
-      const row = sqlite.prepare(`SELECT code FROM file_records WHERE id=?`).get(id);
-      if (row) sqlite.prepare(`INSERT INTO pending_lecture_backups(kind,code,queued_at) VALUES('file',?,?)
-        ON CONFLICT(kind,code) DO UPDATE SET queued_at=excluded.queued_at`).run(row.code, Date.now());
-    })();
+    getDb().prepare(`UPDATE file_records SET file_id=?, file_unique_id=?, channel_msg_id=? WHERE id=?`)
+      .run(file_id, file_unique_id||'', channel_msg_id||null, id);
   },
 };
 
@@ -1495,13 +1467,8 @@ function _fileRow(r) {
 
 const bulkBatch = {
   create({ id, batch_code, user_id, files }) {
-    const sqlite = getDb();
-    sqlite.transaction(() => {
-      sqlite.prepare(`INSERT INTO bulk_batches(id,batch_code,user_id,files,created_at) VALUES(?,?,?,?,?)`)
-        .run(id, batch_code, user_id, JSON.stringify(files||[]), Date.now());
-      sqlite.prepare(`INSERT INTO pending_lecture_backups(kind,code,queued_at) VALUES('batch',?,?)
-        ON CONFLICT(kind,code) DO UPDATE SET queued_at=excluded.queued_at`).run(batch_code, Date.now());
-    })();
+    getDb().prepare(`INSERT INTO bulk_batches(id,batch_code,user_id,files,created_at) VALUES(?,?,?,?,?)`)
+      .run(id, batch_code, user_id, JSON.stringify(files||[]), Date.now());
   },
   findByCode(code) {
     const r = getDb().prepare(`SELECT * FROM bulk_batches WHERE batch_code=? COLLATE NOCASE`).get(code);
@@ -1517,15 +1484,7 @@ const bulkBatch = {
     return getDb().prepare(`SELECT COUNT(*) as c FROM bulk_batches`).get().c;
   },
   deleteByCode(code, userId) {
-    const sqlite = getDb();
-    return sqlite.transaction(() => {
-      const row = sqlite.prepare(`SELECT batch_code FROM bulk_batches WHERE batch_code=? COLLATE NOCASE AND user_id=?`).get(code, userId);
-      if (!row) return false;
-      sqlite.prepare(`DELETE FROM bulk_batches WHERE batch_code=? COLLATE NOCASE AND user_id=?`).run(code, userId);
-      sqlite.prepare(`INSERT INTO pending_lecture_backups(kind,code,queued_at) VALUES('batch',?,?)
-        ON CONFLICT(kind,code) DO UPDATE SET queued_at=excluded.queued_at`).run(row.batch_code, Date.now());
-      return true;
-    })();
+    return getDb().prepare(`DELETE FROM bulk_batches WHERE batch_code=? COLLATE NOCASE AND user_id=?`).run(code, userId).changes > 0;
   },
   // All bulk batches — used by /migrate to walk every file inside every batch.
   findAll() {
@@ -1533,44 +1492,12 @@ const bulkBatch = {
   },
   // Overwrite a batch's files array (e.g. after re-pointing file_ids during /migrate).
   updateFiles(id, files) {
-    const sqlite = getDb();
-    sqlite.transaction(() => {
-      sqlite.prepare(`UPDATE bulk_batches SET files=? WHERE id=?`).run(JSON.stringify(files||[]), id);
-      const row = sqlite.prepare(`SELECT batch_code FROM bulk_batches WHERE id=?`).get(id);
-      if (row) sqlite.prepare(`INSERT INTO pending_lecture_backups(kind,code,queued_at) VALUES('batch',?,?)
-        ON CONFLICT(kind,code) DO UPDATE SET queued_at=excluded.queued_at`).run(row.batch_code, Date.now());
-    })();
+    getDb().prepare(`UPDATE bulk_batches SET files=? WHERE id=?`).run(JSON.stringify(files||[]), id);
   },
 };
 
 function _bulkRow(r) {
   return { ...r, _id: r.id, files: JSON.parse(r.files||'[]'), created_at: new Date(r.created_at) };
-}
-
-// Pending lecture backups are local, durable SQLite jobs. A network failure
-// leaves the job untouched for the next timer tick or process restart.
-const pendingLectureBackup = {
-  list(limit = 50) {
-    return getDb().prepare(`SELECT kind,code,queued_at FROM pending_lecture_backups
-      ORDER BY queued_at LIMIT ?`).all(limit);
-  },
-  remove(kind, code, queuedAt) {
-    // Only acknowledge the exact generation we backed up. A concurrent update
-    // that re-queued the same code must not be accidentally cleared.
-    getDb().prepare(`DELETE FROM pending_lecture_backups
-      WHERE kind=? AND code=? AND queued_at=?`).run(kind, code, queuedAt);
-  },
-  count() {
-    return getDb().prepare(`SELECT COUNT(*) AS count FROM pending_lecture_backups`).get().count;
-  },
-};
-
-// Only a genuinely empty primary should need an automatic Mongo restore.
-// Existing local content wins, even when Mongo has an older copy.
-function hasPrimaryData() {
-  const sqlite = getDb();
-  return ['batches', 'users', 'file_records', 'bulk_batches', 'bot_settings', 'announcements', 'pending_lecture_backups', 'ads_free_subscriptions', 'referrals', 'reward_redemptions']
-    .some(t => !!sqlite.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get());
 }
 
 // ── PENDING DELETE Operations ─────────────────────────────────────────────────
@@ -1936,8 +1863,6 @@ module.exports = {
   getDb,
   syncFromMongo,
   syncToMongo,
-  hasPrimaryData,
-  pendingLectureBackup,
   batch,
   user,
   announcement,
