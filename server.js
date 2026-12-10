@@ -1,4 +1,4 @@
-console.log("[BUILD] MIGRATE-V4-LIVE loaded");
+console.log("[BUILD] MIGRATE-V6-CONTROLLED loaded");
 // Load .env directly — makes the app self-sufficient regardless of whether the
 // launch script (start.sh) exports variables into the shell before running
 // `node server.js`. Wrapped in try/catch so a missing `dotenv` package doesn't
@@ -62,12 +62,6 @@ const LOGS_GROUP_ID = process.env.LOGS_GROUP_ID ? parseInt(process.env.LOGS_GROU
 // so the frontend reads this from /api/config and builds that function name
 // dynamically rather than hardcoding it — see _monetagShow() in index.html.
 const MONETAG_ZONE_ID = process.env.MONETAG_ZONE_ID || "11502469";
-// Choose one ad provider via environment variables. Monetag remains available.
-// Temporary moderation pause, default enabled. ADS_PAUSED=false restores configured provider.
-const ADS_PAUSED = String(process.env.ADS_PAUSED || "true").toLowerCase() !== "false";
-const _configuredAdProvider = (process.env.AD_PROVIDER || "adsgram").toLowerCase();
-const AD_PROVIDER = ADS_PAUSED ? "none" : (["adsgram", "monetag", "none"].includes(_configuredAdProvider) ? _configuredAdProvider : "adsgram");
-const ADSGRAM_BLOCK_ID = String(process.env.ADSGRAM_BLOCK_ID || "57682").trim();
 const CONTACT_LINK = process.env.CONTACT_LINK || "";
 
 // Ilambit DevPort — used to auto-verify UPI payments by UTR against the BharatPe
@@ -614,14 +608,81 @@ function giveawayRulesText() {
   ].join("\n");
 }
 
-// ── MongoDB connect ───────────────────────────────────────────────────────────
-mongoose.connect(MONGO_URI).then(async () => {
-  console.log("MongoDB connected");
-  try { await mongoose.connection.collection("filerecords").dropIndex("expires_at_1"); } catch (e) {}
-  try { await mongoose.connection.collection("filerecords").updateMany({ expires_at: { $ne: null } }, { $set: { expires_at: null } }); } catch (e) {}
-  // Sync all MongoDB → SQLite on startup
-  await db.syncFromMongo(mongoose);
-}).catch((err) => { console.error("MongoDB error:", err.message); process.exit(1); });
+// ── MongoDB optional backup / empty-DB disaster recovery ────────────────────
+// Lectures are ALWAYS written to SQLite first. MongoDB must never block saves
+// or crash the bot. A persistent retry queue lives inside SQLite itself.
+let backingUpLectures = false;
+async function flushPendingLectureBackups() {
+  if (backingUpLectures || mongoose.connection.readyState !== 1) return;
+  backingUpLectures = true;
+  try {
+    for (const job of db.pendingLectureBackup.list(50)) {
+      try {
+        if (job.kind === 'file') {
+          const r = db.fileRecord.findByCode(job.code);
+          if (r) {
+            await FileRecord.findOneAndUpdate({ code:r.code }, {
+              $set: { file_id:r.file_id, file_unique_id:r.file_unique_id||'', file_type:r.file_type,
+                file_name:r.file_name||'file', uploaded_by:r.uploaded_by||null,
+                expires_at:null, channel_msg_id:r.channel_msg_id||null },
+              $setOnInsert: { _id:r.id, code:r.code, created_at:r.created_at }
+            }, { upsert:true, setDefaultsOnInsert:true });
+          } else {
+            // Deleted before backup: remove a possible stale Mongo copy too.
+            await FileRecord.deleteOne({ code: job.code });
+          }
+        } else if (job.kind === 'batch') {
+          const b = db.bulkBatch.findByCode(job.code);
+          if (b) {
+            await BulkBatch.findOneAndUpdate({ batch_code:b.batch_code }, {
+              $set: { user_id:b.user_id, files:b.files },
+              $setOnInsert: { _id:b.id, batch_code:b.batch_code, created_at:b.created_at }
+            }, { upsert:true, setDefaultsOnInsert:true });
+          } else {
+            await BulkBatch.deleteOne({ batch_code:job.code });
+          }
+        }
+        db.pendingLectureBackup.remove(job.kind, job.code, job.queued_at);
+      } catch (err) {
+        console.error(`[Mongo backup retry] ${job.kind}=${job.code}: ${err.message}`);
+        // Keep the SQLite job and retry later. Other jobs may still succeed.
+        if (mongoose.connection.readyState !== 1) break;
+      }
+    }
+  } finally { backingUpLectures = false; }
+}
+function triggerLectureBackup() {
+  // Intentionally not awaited: confirmation depends on SQLite, not MongoDB.
+  flushPendingLectureBackups().catch(e => console.error('Mongo backup error:', e.message));
+}
+
+let mongoConnecting = false;
+async function connectMongoBackup() {
+  if (mongoConnecting || mongoose.connection.readyState !== 0) return;
+  mongoConnecting = true;
+  try {
+    await mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 5000, bufferCommands: false });
+    console.log('MongoDB backup connected');
+    try { await mongoose.connection.collection('filerecords').dropIndex('expires_at_1'); } catch (_) {}
+    try { await mongoose.connection.collection('filerecords').updateMany({ expires_at: { $ne:null } }, { $set:{expires_at:null} }); } catch (_) {}
+    if (!db.hasPrimaryData()) {
+      console.log('SQLite primary is empty: recovering data from MongoDB backup');
+      await db.syncFromMongo(mongoose);
+    } else {
+      console.log('SQLite primary already has data; skipping MongoDB overwrite');
+    }
+    triggerLectureBackup();
+  } catch (err) {
+    console.warn(`MongoDB backup unavailable (SQLite remains primary): ${err.message}`);
+  } finally { mongoConnecting = false; }
+}
+const mongoReadyPromise = connectMongoBackup();
+// Retry after initial connection failures, and continuously clear queued
+// file/batch backups as Mongo becomes reachable again.
+setInterval(() => {
+  if (mongoose.connection.readyState === 0) connectMongoBackup().catch(console.error);
+  else triggerLectureBackup();
+}, 15000);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function getTodayIST() { const now = new Date(); return new Date(now.getTime() + 5.5*60*60*1000).toISOString().slice(0,10); }
@@ -700,6 +761,34 @@ async function saveToStorageChannel(bot, fileInfo) {
   throw new Error(`Storage channel save failed after 3 attempts: ${lastErr?.message || "unknown error"}`);
 }
 
+// Shared Telegram flood-wait state. A 429 from any high-volume path (notably
+// migration) can temporarily affect normal lecture delivery too. Keep the
+// server aware of Telegram's retry_after window and make delivery wait/retry
+// instead of immediately failing for the user.
+let telegramFloodUntil = 0;
+function telegramFloodRetryMs(err) {
+  const sec = Number(err?.response?.body?.parameters?.retry_after || 0);
+  return sec > 0 ? sec * 1000 + 750 : 0;
+}
+async function telegramFloodSafe(label, fn, maxAttempts = 4) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const preWait = telegramFloodUntil - Date.now();
+    if (preWait > 0) await new Promise(r => setTimeout(r, preWait));
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const wait = telegramFloodRetryMs(err);
+      if (!wait || attempt >= maxAttempts) throw err;
+      telegramFloodUntil = Math.max(telegramFloodUntil, Date.now() + wait);
+      console.warn(`[Telegram Flood] ${label}: 429 received, waiting ${Math.ceil(wait/1000)}s (attempt ${attempt}/${maxAttempts})`);
+      await new Promise(r => setTimeout(r, wait));
+    }
+  }
+  throw lastErr;
+}
+
 async function sendFile(bot, chatId, record) {
   // Caption shows full lecture context (batch/subject/chapter/lecture name)
   // instead of the raw file_name — looked up via getLectureContext(record.code),
@@ -712,14 +801,16 @@ async function sendFile(bot, chatId, record) {
   const isVideoType = record.file_type === "video" || record.file_type === "video_note";
   const protect = isVideoType && !hasBotAdminPower(chatId, 'forwardVideos');
   try {
-    switch(record.file_type) {
-      case "photo":      return await bot.sendPhoto(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
-      case "video":      return await bot.sendVideo(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
-      case "audio":      return await bot.sendAudio(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
-      case "voice":      return await bot.sendVoice(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
-      case "video_note": return await bot.sendVideoNote(chatId, record.file_id, { protect_content: protect }); // video notes don't support captions at all
-      default:           return await bot.sendDocument(chatId, record.file_id, { caption, parse_mode: "HTML", filename: record.file_name, protect_content: protect });
-    }
+    return await telegramFloodSafe(`lecture ${record.code || record.id || "file"} -> ${chatId}`, async () => {
+      switch(record.file_type) {
+        case "photo":      return await bot.sendPhoto(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
+        case "video":      return await bot.sendVideo(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
+        case "audio":      return await bot.sendAudio(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
+        case "voice":      return await bot.sendVoice(chatId, record.file_id, { caption, parse_mode: "HTML", protect_content: protect });
+        case "video_note": return await bot.sendVideoNote(chatId, record.file_id, { protect_content: protect }); // video notes don't support captions at all
+        default:           return await bot.sendDocument(chatId, record.file_id, { caption, parse_mode: "HTML", filename: record.file_name, protect_content: protect });
+      }
+    });
   } catch (err) {
     // file_id can go bad (e.g. after switching to a new bot token, since a
     // Telegram file_id is only valid for the bot that issued it). Fall back to
@@ -727,7 +818,19 @@ async function sendFile(bot, chatId, record) {
     // caption, otherwise Telegram keeps whatever caption was on that channel
     // message originally (old filename / promo text) instead of our own.
     if (STORAGE_CHANNEL_ID && record.channel_msg_id) {
-      try { return await bot.copyMessage(chatId, STORAGE_CHANNEL_ID, record.channel_msg_id, { caption, parse_mode: "HTML", protect_content: protect }); } catch (_) {}
+      try {
+        return await telegramFloodSafe(`lecture backup ${record.code || record.id || "file"} -> ${chatId}`, () =>
+          bot.copyMessage(chatId, STORAGE_CHANNEL_ID, record.channel_msg_id, { caption, parse_mode: "HTML", protect_content: protect })
+        );
+      } catch (fallbackErr) {
+        // Keep BOTH errors. The original may indicate a stale file_id while the
+        // backup failure identifies a deleted/unreachable storage message.
+        err.deliveryBackupError = fallbackErr;
+        console.error(`[Lecture delivery backup failed] code=${record.code || 'unknown'} channel_message=${record.channel_msg_id} primary=${err.response?.body?.description || err.message} backup=${fallbackErr.response?.body?.description || fallbackErr.message}`);
+        if (telegramFloodRetryMs(fallbackErr)) throw fallbackErr;
+      }
+    } else {
+      console.error(`[Lecture delivery has no storage backup] code=${record.code || 'unknown'} storage_channel=${Boolean(STORAGE_CHANNEL_ID)} channel_message=${record.channel_msg_id || 'missing'} primary=${err.response?.body?.description || err.message}`);
     }
     throw err;
   }
@@ -1090,9 +1193,28 @@ app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
 app.get("/health", (req, res) => res.json({ status: "ok", uptime: process.uptime(), mongo: mongoose.connection.readyState===1?"connected":"disconnected", sqlite: "active" }));
 app.get("/api/config", (req, res) => {
-  const fj = (process.env.FORCE_JOIN_CHANNELS||"").split(",").map(s=>s.trim()).filter(Boolean);
+  const user = getVerifiedTelegramCheckoutUser(req);
+  if (!user) return res.status(401).json({ error: "Unauthorized" });
+  res.set("Cache-Control", "no-store");
+  const userId = Number(user.id);
+  const uidStr = String(user.id);
+  const fj = (process.env.FORCE_JOIN_CHANNELS || "").split(",").map(s => s.trim()).filter(Boolean);
   const adsFreePlans = getAdsFreePlans();
-  res.json({ ownerId: OWNER_ID, botUsername: BOT_USERNAME||"", forceJoinRequired: fj.length>0, upiId: UPI_ID||"", upiName: UPI_NAME||"", contactLink: CONTACT_LINK||`https://t.me/${BOT_USERNAME}`, paymentProvider: PAYMENT_PROVIDER, razorpayKeyId: RAZORPAY_KEY_ID||"", monetagZoneId: MONETAG_ZONE_ID, adProvider: AD_PROVIDER, adsPaused: ADS_PAUSED, adsgramBlockId: ADSGRAM_BLOCK_ID, adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price, adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price });
+  const isStaff = isOwner(userId) || hasBotAdminPower(userId, "bypassRestrictions");
+  const adsFreeActive = !isStaff && getAdsFreeStatus(uidStr).active;
+
+  const payload = {
+    botUsername: BOT_USERNAME || "",
+    forceJoinRequired: fj.length > 0,
+    contactLink: CONTACT_LINK || (BOT_USERNAME ? `https://t.me/${BOT_USERNAME}` : ""),
+    paymentProvider: PAYMENT_PROVIDER,
+    adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price,
+    adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price,
+  };
+  if (PAYMENT_PROVIDER === "bharatpe" && UPI_ID) payload.upiId = UPI_ID;
+  if (PAYMENT_PROVIDER === "razorpay" && RAZORPAY_KEY_ID) payload.razorpayKeyId = RAZORPAY_KEY_ID;
+  if (!isStaff && !adsFreeActive && MONETAG_ZONE_ID) payload.monetagZoneId = MONETAG_ZONE_ID;
+  res.json(payload);
 });
 
 // Whether this user currently has an active Ads-Free subscription, and when it
@@ -1121,6 +1243,292 @@ app.get("/api/maintenance/status", (req, res) => {
   const allowed = db.settings.get("maintenance_allowlist", []);
   const show = !allowed.includes(String(userId));
   return apiOk(res, { show }, { service: "maintenance" });
+});
+
+function extractStartCode(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s)) {
+    const m = s.match(/[?&]start=([^&#]+)/i);
+    if (!m) return "";
+    try { return decodeURIComponent(m[1]).trim(); } catch (_) { return m[1].trim(); }
+  }
+  return s;
+}
+
+// Shared single/bulk lecture delivery helper used by both `/start <code >`
+// and `POST /api/lectures/deliver` (so Mini App clicks deliver directly via
+// bot without ever exposing file codes to the frontend).
+async function deliverCodeToChat(chatId, fromUser, param, { sendBotErrors = true } = {}) {
+  const userId = fromUser?.id ?? Number(chatId);
+  if (param.startsWith("B") && !db.fileRecord.findByCode(param)) {
+    try {
+      const batch = db.bulkBatch.findByCode(param);
+      if (!batch) {
+        if (sendBotErrors) await bot.sendMessage(chatId, `File not found. Link may be invalid.`).catch(() => {});
+        return { ok: false, status: 404, error: "File not found." };
+      }
+      let hasVideo = false, failedCount = 0, limitBlockedCount = 0, totalEvicted = 0, sentAny = false;
+      for (const f of batch.files) {
+        const isVideoFile = f.file_type === "video" || f.file_type === "video_note";
+        let reserved = false;
+        if (isVideoFile && !bypassesDailyVideoLimit(userId)) {
+          const limCheck = tryReserveVideoSlot(userId);
+          if (!limCheck.allowed) { limitBlockedCount++; continue; }
+          reserved = true;
+        }
+        let sentMsg;
+        try {
+          sentMsg = await sendFile(bot, chatId, f);
+        } catch (fileErr) {
+          if (reserved) releaseVideoSlot(userId);
+          failedCount++;
+          continue;
+        }
+        if (sentMsg) sentAny = true;
+        if (isVideoFile && sentMsg) {
+          hasVideo = true;
+          totalEvicted += await scheduleDelete(bot, chatId, sentMsg.message_id, new Date(Date.now() + 6 * 60 * 60 * 1000));
+        }
+        if (sentMsg) logLectureActivity(bot, fromUser, { file_type: f.file_type, file_name: f.file_name, code: param });
+      }
+      if (hasVideo) {
+        const noticeLines = [`⚠️ Videos will auto-delete after 6 hours.`];
+        const ev = evictionNotice(totalEvicted);
+        if (ev) noticeLines.push("", ev);
+        await bot.sendMessage(chatId, noticeLines.join("\n")).catch(() => {});
+      }
+      if (failedCount > 0) await bot.sendMessage(chatId, `⚠️ ${failedCount} file(s) in this batch couldn't be delivered (owner needs to re-upload them).`).catch(() => {});
+      if (limitBlockedCount > 0) await bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\n${limitBlockedCount} video(s) in this batch weren't sent — you've hit your <b>${DAILY_VIDEO_LIMIT} videos/day</b> limit.\n📅 Resets at midnight.`, { parse_mode: "HTML" }).catch(() => {});
+      if (!sentAny && limitBlockedCount > 0) return { ok: false, status: 429, error: `Daily limit reached (${DAILY_VIDEO_LIMIT} videos/day). Resets at midnight.` };
+      if (!sentAny && failedCount > 0) return { ok: false, status: 502, error: "Could not deliver this batch." };
+      return { ok: true };
+    } catch (err) {
+      console.error(`[Bulk lecture delivery] code=${param} error=${err.response?.body?.description || err.message}`);
+      if (sendBotErrors) await bot.sendMessage(chatId, `⚠️ Batch delivery failed. Please try again. If it keeps happening, contact the owner with code: ${param}`).catch(() => {});
+      return { ok: false, status: 502, error: "Batch delivery failed. Please try again." };
+    }
+  }
+
+  try {
+    const record = db.fileRecord.findByCode(param);
+    if (!record) {
+      if (sendBotErrors) await bot.sendMessage(chatId, `File not found. Link may be invalid.`).catch(() => {});
+      return { ok: false, status: 404, error: "File not found." };
+    }
+    const isVideo = record.file_type === "video" || record.file_type === "video_note";
+    if (isVideo && db.fileRecord.isDeliveryActive(record.id, chatId, 6 * 60 * 60 * 1000)) {
+      if (sendBotErrors) await bot.sendMessage(chatId, `⚠️ This video was already delivered. You can request it again after 6 hours.`).catch(() => {});
+      return { ok: false, status: 429, error: "Already delivered. You can request it again after 6 hours." };
+    }
+    if (isVideo && !bypassesDailyVideoLimit(userId)) {
+      const limCheck = tryReserveVideoSlot(userId);
+      if (!limCheck.allowed) {
+        if (sendBotErrors) await bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\nYou've watched <b>${DAILY_VIDEO_LIMIT} videos</b> today.\n📅 Resets at midnight.`, { parse_mode: "HTML" }).catch(() => {});
+        return { ok: false, status: 429, error: `Daily limit reached (${DAILY_VIDEO_LIMIT} videos/day). Resets at midnight.` };
+      }
+      let sentMsg;
+      try {
+        sentMsg = await sendFile(bot, chatId, record);
+      } catch (err) {
+        releaseVideoSlot(userId);
+        throw err;
+      }
+      const lim = limCheck;
+      const evicted = await scheduleDelete(bot, chatId, sentMsg.message_id, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      db.fileRecord.addDeliveredTo(record.id, chatId);
+      FileRecord.updateOne({ code: record.code }, { $addToSet: { delivered_to: chatId } }).catch(() => {});
+      stampMongoDeliveredAt(record.id, chatId, Date.now());
+      await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      checkSuspiciousActivity(bot, fromUser, record.code);
+      logLectureActivity(bot, fromUser, record, { todayUsed: lim.used });
+      const lines = [`⚠️ This video auto-deletes in 6 hours.`, ``, `📊 <b>Today:</b> ${lim.used}/${DAILY_VIDEO_LIMIT} videos`];
+      if (lim.remaining === 0) lines.push(`🚫 Limit reached for today!`);
+      else if (lim.remaining <= 3) lines.push(`⚠️ Only <b>${lim.remaining}</b> left today!`);
+      const evictionMsg = evictionNotice(evicted);
+      if (evictionMsg) lines.push(``, evictionMsg);
+      await bot.sendMessage(chatId, lines.join("\n"), { parse_mode: "HTML" }).catch(() => {});
+      return { ok: true };
+    }
+    const sentMsg = await sendFile(bot, chatId, record);
+    logLectureActivity(bot, fromUser, record, null);
+    if (isVideo) {
+      const evicted = await scheduleDelete(bot, chatId, sentMsg.message_id, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      db.fileRecord.addDeliveredTo(record.id, chatId);
+      FileRecord.updateOne({ code: record.code }, { $addToSet: { delivered_to: chatId } }).catch(() => {});
+      stampMongoDeliveredAt(record.id, chatId, Date.now());
+      await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now() + 6 * 60 * 60 * 1000));
+      const ownerLines = [`⚠️ This video auto-deletes in 6 hours.`];
+      const ownerEvictionMsg = evictionNotice(evicted);
+      if (ownerEvictionMsg) ownerLines.push(``, ownerEvictionMsg);
+      await bot.sendMessage(chatId, ownerLines.join("\n")).catch(() => {});
+    }
+    return { ok: true };
+  } catch (err) {
+    const primary = err.response?.body?.description || err.message;
+    const backup = err.deliveryBackupError?.response?.body?.description || err.deliveryBackupError?.message;
+    console.error(`[Lecture delivery failed] code=${param} user=${chatId} primary=${primary}${backup ? ` backup=${backup}` : ''}`);
+    const unavailable = /wrong file identifier|file identifier|file reference|file not found|message to copy not found|message_id_invalid|message to forward not found/i.test(`${primary} ${backup || ''}`);
+    const cantInitiate = /bot was blocked|user is deactivated|chat not found|bot can't initiate/i.test(primary || "");
+    if (sendBotErrors && !cantInitiate) {
+      bot.sendMessage(chatId, unavailable
+        ? `⚠️ This lecture's Telegram file/backup is unavailable. Please contact the admin with lecture code: ${param}`
+        : `⚠️ Lecture could not be delivered. Please retry. If it persists, contact the admin with lecture code: ${param}`
+      ).catch(() => {});
+    }
+    return {
+      ok: false,
+      status: cantInitiate ? 400 : 502,
+      error: cantInitiate
+        ? "Please open the bot and tap /start first so it can message you."
+        : "Lecture could not be delivered. Please try again."
+    };
+  }
+}
+
+// Delivers a single FileRecord to the owner's DM, scheduling the normal 6h
+// auto-delete for videos while respecting the owner's exemption from the
+// 3-active-video cap (enforceActiveVideoCap returns 0 for OWNER_ID).
+async function deliverFileToOwner(record, fromUser, activityCode) {
+  const isVideo = record.file_type === "video" || record.file_type === "video_note";
+  const sentMsg = await sendFile(bot, OWNER_ID, record);
+  logLectureActivity(bot, fromUser, activityCode ? { file_type: record.file_type, file_name: record.file_name, code: activityCode } : record, null);
+  if (isVideo && sentMsg) {
+    await scheduleDelete(bot, OWNER_ID, sentMsg.message_id, new Date(Date.now() + 6 * 60 * 60 * 1000));
+    if (record.id) {
+      db.fileRecord.addDeliveredTo(record.id, OWNER_ID);
+      FileRecord.updateOne({ code: record.code }, { $addToSet: { delivered_to: OWNER_ID } }).catch(() => {});
+      stampMongoDeliveredAt(record.id, OWNER_ID, Date.now());
+      await scheduleUndeliver(record.id, record.code, OWNER_ID, new Date(Date.now() + 6 * 60 * 60 * 1000));
+    }
+  }
+  return { isVideo };
+}
+
+// Server-side single lecture / notes delivery so raw Telegram file codes are
+// never sent to the Mini App or exposed in browser network payloads.
+app.post("/api/lectures/deliver", async (req, res) => {
+  try {
+    const user = getVerifiedTelegramCheckoutUser(req);
+    if (!user) return res.status(401).json({ error: "Unauthorized" });
+    if (!bot) return res.status(503).json({ error: "Bot is not ready yet. Please try again." });
+
+    const userId = Number(user.id);
+    const uidStr = String(user.id);
+    if (!isOwner(userId) && db.bannedUser.isBanned(uidStr)) {
+      return res.status(403).json({ error: "You have been banned from using this bot." });
+    }
+
+    const lectureId = String(req.body?.lectureId || "").trim();
+    const type = req.body?.type === "notes" ? "notes" : "lecture";
+    if (!lectureId) return res.status(400).json({ error: "lectureId required" });
+
+    const found = courseRoutes.findLectureById(lectureId);
+    if (!found) return res.status(404).json({ error: "Lecture not found" });
+    const { batch, lecture } = found;
+    if (lecture.comingSoon) return res.status(400).json({ error: "Lecture is coming soon" });
+
+    const staffBypass = isOwner(userId) || hasBotAdminPower(userId, "bypassRestrictions");
+    if (!staffBypass) {
+      if (batch.isPublic !== true) return res.status(404).json({ error: "Lecture not found" });
+      const hasPrem = courseRoutes.hasPremiumAccess(uidStr, batch);
+      if (batch.isPremium && !lecture.isDemo && !hasPrem) {
+        return res.status(403).json({ error: "Premium access required" });
+      }
+      const permanentlyUnlocked = Array.isArray(batch.premiumUsers) && batch.premiumUsers.includes(uidStr);
+      if (!lecture.isDemo && !permanentlyUnlocked && !(batch.isPremium && hasPrem)) {
+        const adsFree = getAdsFreeStatus(uidStr);
+        const accessRec = db.access.findOne(uidStr);
+        const hasAdPass = !!(accessRec && accessRec.expiresAt && new Date(accessRec.expiresAt) > new Date());
+        if (!adsFree.active && !hasAdPass) {
+          return res.status(403).json({ error: "Watch an ad to unlock access!" });
+        }
+      }
+    }
+
+    const rawTarget = String(type === "notes" ? (lecture.notes || "") : (lecture.link || "")).trim();
+    if (!rawTarget) return res.status(404).json({ error: "Link not available" });
+
+    const isExternalUrl = /^https?:\/\//i.test(rawTarget) && !/^https?:\/\/t\.me\/[^?]+\?start=/i.test(rawTarget);
+    if (isExternalUrl) {
+      return res.json({ ok: true, externalUrl: rawTarget });
+    }
+
+    const code = extractStartCode(rawTarget);
+    if (!code) return res.status(404).json({ error: "Link not available" });
+
+    const result = await deliverCodeToChat(userId, user, code, { sendBotErrors: false });
+    if (!result.ok) {
+      return res.status(result.status || 500).json({ error: result.error || "Delivery failed" });
+    }
+    return res.json({ ok: true, delivered: true });
+  } catch (e) {
+    console.error("Lecture deliver error:", e.message);
+    res.status(500).json({ error: "Delivery failed" });
+  }
+});
+
+// Owner-only batch lecture delivery: lets the owner select multiple lectures in
+// the Mini App and receive all of them in Telegram in one action.
+app.post("/api/owner/deliver-lectures", async (req, res) => {
+  try {
+    const user = getVerifiedTelegramCheckoutUser(req);
+    if (!user) return res.status(401).json({ error: "Unauthorized" });
+    if (!isOwner(Number(user.id))) return res.status(403).json({ error: "Owner only" });
+    if (!bot) return res.status(503).json({ error: "Bot is not ready yet. Please try again." });
+
+    const lectureIds = Array.isArray(req.body?.lectureIds) ? req.body.lectureIds : [];
+    const rawList = Array.isArray(req.body?.codes) ? req.body.codes : [];
+    const seen = new Set();
+    const codes = [];
+    for (const lid of lectureIds) {
+      const found = courseRoutes.findLectureById(String(lid || "").trim());
+      const code = extractStartCode(found?.lecture?.link || "");
+      if (code && !seen.has(code)) { seen.add(code); codes.push(code); }
+    }
+    for (const item of rawList) {
+      const code = extractStartCode(item);
+      if (code && !seen.has(code)) { seen.add(code); codes.push(code); }
+    }
+    if (!codes.length) return res.status(400).json({ error: "Select at least one lecture." });
+    if (codes.length > 100) return res.status(400).json({ error: "Please select at most 100 lectures at a time." });
+
+    let videos = 0, others = 0, failed = 0, notFound = 0;
+    for (const code of codes) {
+      const single = db.fileRecord.findByCode(code);
+      if (!single && code.startsWith("B")) {
+        const batch = db.bulkBatch.findByCode(code);
+        if (!batch) { notFound++; continue; }
+        for (const f of batch.files) {
+          try {
+            const { isVideo } = await deliverFileToOwner(f, user, code);
+            if (isVideo) videos++; else others++;
+          } catch (err) {
+            console.error(`[Owner multi-deliver bulk] code=${code} error=${err.response?.body?.description || err.message}`);
+            failed++;
+          }
+        }
+        continue;
+      }
+      if (!single) { notFound++; continue; }
+      try {
+        const { isVideo } = await deliverFileToOwner(single, user, null);
+        if (isVideo) videos++; else others++;
+      } catch (err) {
+        console.error(`[Owner multi-deliver] code=${code} error=${err.response?.body?.description || err.message}`);
+        failed++;
+      }
+    }
+
+    if (videos > 0) {
+      await bot.sendMessage(OWNER_ID, `⚠️ ${videos} selected video${videos === 1 ? "" : "s"} delivered — auto-deletes in 6 hours.`).catch(() => {});
+    }
+
+    res.json({ ok: true, delivered: videos + others, videos, others, failed, notFound });
+  } catch (e) {
+    console.error("Owner multi-deliver error:", e.message);
+    res.status(500).json({ error: "Delivery failed" });
+  }
 });
 
 // Generates the payment UPI QR server-side (so it's a real, shareable/downloadable HTTPS
@@ -1277,7 +1685,6 @@ app.use("/api", courseRoutes);
 const autoLectureSession = courseRoutes.autoLectureSession;
 const autoAddLecture = courseRoutes.autoAddLecture;
 const autoSetLectureNotes = courseRoutes.autoSetLectureNotes;
-const autoFindFirstMissingNotes = courseRoutes.autoFindFirstMissingNotes;
 const autoDeleteLecture = courseRoutes.autoDeleteLecture;
 
 app.post("/api/pay-request", async (req, res) => {
@@ -1804,6 +2211,9 @@ const BULK_TIMEOUT_MS = 5 * 60 * 1000;
 
 // ── Bot startup ───────────────────────────────────────────────────────────────
 async function startBot() {
+  // Only an empty/new SQLite DB requires a recovery attempt before polling.
+  // Existing SQLite records are usable even if MongoDB is offline.
+  if (!db.hasPrimaryData()) await mongoReadyPromise;
   try { await fetch(`https://api.telegram.org/bot${TOKEN}/getUpdates?offset=-1&timeout=0`, { signal: AbortSignal.timeout(10000) }); } catch (_) {}
   console.log("Clearing old polling...");
 
@@ -1932,101 +2342,7 @@ async function startBot() {
         return;
       }
 
-      if (param.startsWith("B")) {
-        try {
-          const batch = db.bulkBatch.findByCode(param);
-          if (!batch) return bot.sendMessage(chatId, `File not found. Link may be invalid.`);
-          let hasVideo = false, failedCount = 0, limitBlockedCount = 0, totalEvicted = 0;
-          for (const f of batch.files) {
-            const isVideoFile = f.file_type==="video"||f.file_type==="video_note";
-            // Same daily cap enforced on the single-file path below — this loop
-            // was missing it entirely, letting a batch of N videos bypass the
-            // per-day limit completely regardless of N. Video only; owner and
-            // admins with Bypass 10 Video Limit are exempt. Non-video files are
-            // unaffected, same as the single-file path.
-            // Reserve BEFORE sending (atomic, no await gap) so parallel requests
-            // can't all pass the check before any of them commit — see
-            // tryReserveVideoSlot() for why.
-            let reserved = false;
-            if (isVideoFile && !bypassesDailyVideoLimit(userId)) {
-              const limCheck = tryReserveVideoSlot(userId);
-              if (!limCheck.allowed) { limitBlockedCount++; continue; }
-              reserved = true;
-            }
-            let sentMsg;
-            try {
-              sentMsg = await sendFile(bot, chatId, f);
-            } catch (fileErr) {
-              // One broken file (dead file_id + no channel copy to fall back on) must
-              // not abort the whole batch — skip it and keep sending the rest.
-              if (reserved) releaseVideoSlot(userId); // give the slot back, delivery never happened
-              failedCount++;
-              continue;
-            }
-            if (isVideoFile && sentMsg) {
-              hasVideo=true;
-              totalEvicted += await scheduleDelete(bot,chatId,sentMsg.message_id,new Date(Date.now()+6*60*60*1000));
-            }
-            if (sentMsg) logLectureActivity(bot, msg.from, { file_type: f.file_type, file_name: f.file_name, code: param });
-          }
-          if (hasVideo) {
-            var noticeLines = [`⚠️ Videos will auto-delete after 6 hours.`];
-            var ev = evictionNotice(totalEvicted);
-            if (ev) noticeLines.push("", ev);
-            await bot.sendMessage(chatId, noticeLines.join("\n"));
-          }
-          if (failedCount > 0) await bot.sendMessage(chatId, `⚠️ ${failedCount} file(s) in this batch couldn't be delivered (owner needs to re-upload them).`);
-          if (limitBlockedCount > 0) await bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\n${limitBlockedCount} video(s) in this batch weren't sent — you've hit your <b>${DAILY_VIDEO_LIMIT} videos/day</b> limit.\n📅 Resets at midnight.`, { parse_mode:"HTML" });
-          return;
-        } catch (err) { return bot.sendMessage(chatId, `Error occurred. Please try again.`); }
-      }
-
-      // Single file
-      try {
-        const record = db.fileRecord.findByCode(param);
-        if (!record) return bot.sendMessage(chatId, `File not found. Link may be invalid.`);
-        const isVideo = record.file_type==="video"||record.file_type==="video_note";
-        if (isVideo && db.fileRecord.isDeliveryActive(record.id, chatId, 6*60*60*1000)) return bot.sendMessage(chatId, `⚠️ This video was already delivered. You can request it again after 6 hours.`);
-        if (isVideo && !bypassesDailyVideoLimit(userId)) {
-          const limCheck = tryReserveVideoSlot(userId);
-          if (!limCheck.allowed) return bot.sendMessage(chatId, `🚫 <b>Daily limit reached!</b>\n\nYou've watched <b>${DAILY_VIDEO_LIMIT} videos</b> today.\n📅 Resets at midnight.`, { parse_mode:"HTML" });
-          let sentMsg;
-          try {
-            sentMsg = await sendFile(bot, chatId, record);
-          } catch (err) {
-            releaseVideoSlot(userId); // delivery failed — give the reserved slot back
-            throw err;
-          }
-          const lim = limCheck;
-          const evicted = await scheduleDelete(bot,chatId,sentMsg.message_id,new Date(Date.now()+6*60*60*1000));
-          db.fileRecord.addDeliveredTo(record.id,chatId);
-          FileRecord.updateOne({ code:record.code },{ $addToSet:{ delivered_to:chatId } }).catch(() => {});
-          stampMongoDeliveredAt(record.id, chatId, Date.now());
-          await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now()+6*60*60*1000));
-          checkSuspiciousActivity(bot, msg.from, record.code);
-          logLectureActivity(bot, msg.from, record, { todayUsed: lim.used });
-          const lines=[`⚠️ This video auto-deletes in 6 hours.`,``,`📊 <b>Today:</b> ${lim.used}/${DAILY_VIDEO_LIMIT} videos`];
-          if(lim.remaining===0) lines.push(`🚫 Limit reached for today!`);
-          else if(lim.remaining<=3) lines.push(`⚠️ Only <b>${lim.remaining}</b> left today!`);
-          const evictionMsg = evictionNotice(evicted);
-          if (evictionMsg) lines.push(``, evictionMsg);
-          await bot.sendMessage(chatId, lines.join("\n"), { parse_mode:"HTML" });
-          return;
-        }
-        const sentMsg = await sendFile(bot, chatId, record);
-        logLectureActivity(bot, msg.from, record, null);
-        if (isVideo) {
-          const evicted = await scheduleDelete(bot,chatId,sentMsg.message_id,new Date(Date.now()+6*60*60*1000));
-          db.fileRecord.addDeliveredTo(record.id,chatId);
-          FileRecord.updateOne({ code:record.code },{ $addToSet:{ delivered_to:chatId } }).catch(() => {});
-          stampMongoDeliveredAt(record.id, chatId, Date.now());
-          await scheduleUndeliver(record.id, record.code, chatId, new Date(Date.now()+6*60*60*1000));
-          var ownerLines = [`⚠️ This video auto-deletes in 6 hours.`];
-          var ownerEvictionMsg = evictionNotice(evicted);
-          if (ownerEvictionMsg) ownerLines.push(``, ownerEvictionMsg);
-          await bot.sendMessage(chatId, ownerLines.join("\n"));
-        }
-      } catch (err) { console.error("Deep link error:", err.message); bot.sendMessage(chatId, `Error occurred. Please try again.`); }
+      await deliverCodeToChat(chatId, msg.from, param, { sendBotErrors: true });
       return;
     }
 
@@ -2082,105 +2398,6 @@ async function startBot() {
     bot.sendMessage(chatId, welcomeText, { parse_mode:"HTML", reply_markup:{ inline_keyboard: startButtons } });
   });
 
-
-  // ── Daily personalized referral reminder ────────────────────────────────────
-  // One optional message per user per India calendar day, distributed across
-  // independently randomized 10:00-20:59 IST slots. A deterministic daily hash
-  // keeps each user's slot stable across restarts, but changes it every day.
-  // SQLite records sent dates, so restarting the bot never repeats a reminder.
-  const REFERRAL_REMINDER_ENABLED =
-    String(process.env.REFERRAL_REMINDER_ENABLED || "true").toLowerCase() !== "false";
-  const REMINDER_PREFIX = "referral_reminder_";
-  const reminderDayAndMinute = () => {
-    const ist = new Date(Date.now() + 330 * 60000);
-    return { day: ist.toISOString().slice(0, 10), minute: ist.getUTCHours() * 60 + ist.getUTCMinutes() };
-  };
-  const reminderSlot = (day, uid) => {
-    const digest = crypto.createHash("sha256").update(day + ":" + uid).digest();
-    return 10 * 60 + digest.readUInt32BE(0) % (11 * 60);
-  };
-  const reminderKey = (uid) => REMINDER_PREFIX + "last_sent_" + uid;
-  const optOutKey = (uid) => REMINDER_PREFIX + "optout_" + uid;
-  let reminderScanRunning = false;
-  async function scanReferralReminders() {
-    if (!REFERRAL_REMINDER_ENABLED || reminderScanRunning || !BOT_USERNAME) return;
-    const { day, minute } = reminderDayAndMinute();
-    // Quiet hours 21:00-10:00 India time; don't send missed reminders at night.
-    if (minute < 600 || minute >= 1260) return;
-    reminderScanRunning = true;
-    try {
-      let delivered = 0;
-      // Existing known Telegram users only, with no added DB collections.
-      for (const row of db.user.listAll()) {
-        if (delivered >= 100) break; // throttle to <= 100 attempts per scan
-        const uid = String(row.userId || "");
-        if (!/^\d+$/.test(uid) || uid === String(OWNER_ID)) continue;
-        if (db.bannedUser.isBanned(uid)) continue;
-        if (db.settings.get(optOutKey(uid), false)) continue;
-        if (db.settings.get(reminderKey(uid), "") === day) continue;
-        if (minute < reminderSlot(day, uid)) continue;
-
-        const inviteLink = `https://t.me/${BOT_USERNAME}?start=ref_${uid}`;
-        const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteLink)}&text=${encodeURIComponent("Join CA Inter Learning for lectures and PDF notes! 📚")}`;
-        const firstName = String(row.firstName || "Friend").trim().slice(0, 60) || "Friend";
-        const message =
-          `📚 <b>CA INTER — SHARE & EARN</b> 🎁\n\n` +
-          `Hey <b>${esc(firstName)}</b>! 👋\n\n` +
-          `Apne CA Inter friends ko free lectures aur PDF notes ke baare mein batao! 🚀\n\n` +
-          `🎓 <b>Doston ko milega:</b>\n✅ CA Inter Lectures\n✅ Chapter-wise PDF Notes\n✅ Free Learning Resources\n\n` +
-          `🎁 <b>Tumhe milega:</b>\n⭐ Har successful referral par <b>5 Points!</b>\n\n` +
-          `💜 <b>Keep Learning, Keep Sharing!</b>\n\n` +
-          `🔕 Daily reminder band karna ho to /reminderoff bhejo.`;
-        try {
-          await bot.sendMessage(Number(uid), message, {
-            parse_mode: "HTML",
-            disable_web_page_preview: true,
-            reply_markup: { inline_keyboard: [[
-              { text: "📤 Share Bot & Earn Points", url: shareUrl }
-            ]] }
-          });
-          // Persist only after Telegram confirms successful delivery.
-          db.settings.set(reminderKey(uid), day);
-        } catch (e) {
-          const err = String(e?.message || "");
-          if (/blocked by the user|user is deactivated|chat not found|Forbidden/i.test(err)) {
-            // Permanent delivery failures are not retried every day.
-            db.settings.set(optOutKey(uid), true);
-          } else {
-            console.error("Referral reminder failed for " + uid + ": " + err);
-          }
-        }
-        delivered++;
-        // Conservatively below Telegram's common broadcast rate limits.
-        await wait(300);
-      }
-    } catch (e) {
-      console.error("Daily referral reminder scan failed:", e?.message || e);
-    } finally {
-      reminderScanRunning = false;
-    }
-  }
-
-  bot.onText(/^\/reminderoff(?:@\w+)?\s*$/i, (msg) => {
-    if (isGroupChat(msg) || !msg.from?.id) return;
-    db.settings.set(optOutKey(String(msg.from.id)), true);
-    bot.sendMessage(msg.chat.id, "🔕 Daily sharing reminders OFF. Dobara chalu karne ke liye /reminderon bhejo.").catch(() => {});
-  });
-  bot.onText(/^\/reminderon(?:@\w+)?\s*$/i, (msg) => {
-    if (isGroupChat(msg) || !msg.from?.id) return;
-    db.settings.set(optOutKey(String(msg.from.id)), false);
-    bot.sendMessage(msg.chat.id, "🔔 Daily sharing reminders ON. Ab din mein maximum ek reminder random time par milega.").catch(() => {});
-  });
-  if (REFERRAL_REMINDER_ENABLED) {
-    // The first scan only delivers messages in the daytime IST window.
-    scanReferralReminders().catch(e => console.error("Reminder startup scan:", e.message));
-    const referralReminderTimer = setInterval(() => {
-      scanReferralReminders().catch(e => console.error("Reminder timer:", e.message));
-    }, 60 * 1000);
-    referralReminderTimer.unref?.();
-    console.log("Daily referral reminder scheduler enabled (10:00-20:59 IST).");
-  }
-
   // ── /admin ────────────────────────────────────────────────────────────────
   // Owner-only reference — lists every admin command, grouped by category, with
   // a one-line description and its arguments. Kept in plain (arg) placeholder
@@ -2198,8 +2415,10 @@ async function startBot() {
 • /cancel — Cancel the current bulk upload session
 • /myfiles — List all files you've uploaded, with codes
 • /delete (code) — Delete a file or batch by its code
-• /migrate — Migrate files from the old storage channel
-• /stopmigrate — Safely stop the running migration
+• /migrate repair — OLD bot: repair missing storage backup IDs
+• /migrate rebind — NEW bot: bind exact backups to this bot
+• /migrate full — Run all migration phases
+• /stopmigrate — Stop the running migration
 • /sync — Sync SQLite and MongoDB data
 
 <b>🎬 Auto-Save Mode</b> (start/stop from the app)
@@ -2270,7 +2489,7 @@ async function startBot() {
     try {
       if (autoLectureSession.lastActionType === "notes") {
         await autoSetLectureNotes({ batchId: autoLectureSession.batchId, subjectId: autoLectureSession.subjectId, chapterId: autoLectureSession.chapterId, unitId: autoLectureSession.unitId, lectureId: autoLectureSession.lastLectureId, notes: "" });
-        await bot.sendMessage(chatId, `↩️ <b>Undone</b> — notes removed from the last attached lecture.`, { parse_mode: "HTML" });
+        await bot.sendMessage(chatId, `↩️ <b>Undone</b> — notes removed from Lecture ${autoLectureSession.lectureCount}.`, { parse_mode: "HTML" });
       } else {
         const removedName = await autoDeleteLecture({ batchId: autoLectureSession.batchId, subjectId: autoLectureSession.subjectId, chapterId: autoLectureSession.chapterId, unitId: autoLectureSession.unitId, lectureId: autoLectureSession.lastLectureId });
         autoLectureSession.lectureCount = Math.max(0, autoLectureSession.lectureCount - 1);
@@ -2385,8 +2604,9 @@ async function startBot() {
       const storedFiles=[];
       for (const f of session.files) storedFiles.push(await saveToStorageChannel(bot,f));
       const id=db.generateId();
+      // SQLite is primary. Its transaction also queues a durable Mongo backup.
       db.bulkBatch.create({ id, batch_code:batchCode, user_id:userId, files:storedFiles });
-      BulkBatch.create({ batch_code:batchCode, user_id:userId, files:storedFiles }).catch(() => {});
+      triggerLectureBackup();
       const link=`https://t.me/${BOT_USERNAME}?start=${batchCode}`;
       await bot.deleteMessage(chatId,processing.message_id);
       const fileList=session.files.map((f,i)=>`${i+1}. ${f.file_name}`).join("\n");
@@ -2653,6 +2873,59 @@ async function startBot() {
     bot.sendMessage(chatId,`✅ Added <code>${esc(word)}</code>. Total: ${rmWords.length}`,{parse_mode:"HTML"});
   });
 
+  // ── /checklec CODE ────────────────────────────────────────────────────────
+  // Owner-only diagnosis for one broken lecture. Verifies the DB record and
+  // actual storage-channel message access without modifying the lecture link.
+  bot.onText(/^\/checklec(?:\s+(.+))?$/i, async (msg, match) => {
+    if (isGroupChat(msg) || !isOwner(msg.from?.id)) return;
+    const chatId = msg.chat.id;
+    const raw = String(match[1] || '').trim();
+    const extracted = raw.match(/[?&]start=([a-zA-Z0-9]+)/i);
+    const code = extracted ? extracted[1] : raw.replace(/^\s*\/start\s+/i, '').trim();
+    if (!/^[a-zA-Z0-9]{1,80}$/.test(code)) {
+      return bot.sendMessage(chatId, 'Usage: /checklec FILECODE\nOr: /checklec https://t.me/YourBot?start=FILECODE');
+    }
+    const record = db.fileRecord.findByCode(code);
+    if (!record) return bot.sendMessage(chatId, `❌ No single-file record found for code ${esc(code)}. Check the saved link or MongoDB sync.`, { parse_mode:'HTML' });
+    const lines = [
+      `🔎 <b>Lecture health check</b>`,
+      `Code: <code>${esc(record.code)}</code>`,
+      `File: ${esc(record.file_name)}`,
+      `Type: ${esc(record.file_type)}`,
+      `SQLite: ✅ found`,
+      `Channel ID: ${record.channel_msg_id || 'missing'}`
+    ];
+    try {
+      const mongoRecord = await FileRecord.findOne({code:record.code}).select('file_id channel_msg_id').lean();
+      if (!mongoRecord) lines.push('MongoDB: ❌ missing (record can disappear on fresh deployment)');
+      else {
+        lines.push('MongoDB: ✅ found');
+        if (String(mongoRecord.file_id) !== String(record.file_id)) lines.push('⚠️ SQLite/Mongo file IDs differ');
+        if (Number(mongoRecord.channel_msg_id || 0) !== Number(record.channel_msg_id || 0)) lines.push('⚠️ SQLite/Mongo backup message IDs differ');
+      }
+    } catch (err) { lines.push(`MongoDB: ⚠️ ${esc(err.message)}`); }
+    if (!STORAGE_CHANNEL_ID) {
+      lines.push('Backup: ❌ STORAGE_CHANNEL_ID not configured');
+    } else if (!record.channel_msg_id) {
+      lines.push('Backup: ❌ no stored channel message ID');
+    } else {
+      let probe = null;
+      try {
+        // A forward of the stored original is a reliable existence/access test.
+        // Unlike getFile(), it also works for very large Telegram videos.
+        probe = await telegramFloodSafe(`lecture health check ${code}`, () => bot.forwardMessage(chatId, STORAGE_CHANNEL_ID, record.channel_msg_id), 3);
+        const info = extractFileInfo(probe);
+        lines.push(info ? 'Backup: ✅ message accessible and media present' : 'Backup: ❌ message contains no supported media');
+      } catch (err) {
+        lines.push(`Backup: ❌ ${esc(err.response?.body?.description || err.message)}`);
+      } finally {
+        if (probe?.message_id) await bot.deleteMessage(chatId, probe.message_id).catch(() => {});
+      }
+    }
+    lines.push('Note: Backup check does not itself test whether the old file_id can be delivered. Logs now show that error on a real failed request.');
+    return bot.sendMessage(chatId, lines.join('\n'), { parse_mode:'HTML' });
+  });
+
   // ── /migrate ──────────────────────────────────────────────────────────────
   // Rebinds old Telegram file_ids to the CURRENT bot token. Exact channel_msg_id
   // matches are always preferred. If an older record lost channel_msg_id, the
@@ -2670,7 +2943,7 @@ async function startBot() {
     if (!migrateRunning) return bot.sendMessage(chatId, `ℹ️ No migration is currently running.`);
     if (migrateStopRequested) return bot.sendMessage(chatId, `🛑 Migration stop is already requested.`);
     migrateStopRequested = true;
-    return bot.sendMessage(chatId, `🛑 <b>Stop requested</b>\n\nThe current Telegram operation will finish, then migration will stop safely. Already migrated records will remain saved.`, { parse_mode: "HTML" });
+    return bot.sendMessage(chatId, `🛑 <b>Stop requested</b>\n\nThe current Telegram operation is timeout-protected, so migration should stop within about 20 seconds. Already migrated records will remain saved.`, { parse_mode: "HTML" });
   });
 
   function migrationNameKey(fileName, fileType) {
@@ -2684,12 +2957,25 @@ async function startBot() {
     const sec = Number(err?.response?.body?.parameters?.retry_after || 0);
     return sec > 0 ? sec * 1000 + 500 : 0;
   }
+  const MIGRATION_CALL_TIMEOUT_MS = 18000;
+  function migrationWithTimeout(promise, label, ms = MIGRATION_CALL_TIMEOUT_MS) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error(`${label} timed out after ${Math.round(ms/1000)}s`);
+        e.code = "MIGRATION_TIMEOUT";
+        reject(e);
+      }, ms);
+    });
+    return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+  }
 
-  bot.onText(/\/migrate(?:\s+.*)?$/i, async (msg) => {
+  bot.onText(/\/migrate(?:\s+(repair|rebind|full))?\s*$/i, async (msg, match) => {
     if (isGroupChat(msg) || !isOwner(msg.from?.id)) return;
     const chatId = msg.chat.id;
+    const migrateMode = String(match?.[1] || "full").toLowerCase();
     if (!STORAGE_CHANNEL_ID) return bot.sendMessage(chatId, `⚠️ STORAGE_CHANNEL_ID not set — nothing to migrate from.`);
-    if (migrateRunning) return bot.sendMessage(chatId, `⚠️ A migration is already running.`);
+    if (migrateRunning) return bot.sendMessage(chatId, `⚠️ A migration is already running. Use /stopmigrate and wait up to ~20 seconds.`);
     migrateRunning = true;
     migrateStopRequested = false;
 
@@ -2713,7 +2999,7 @@ async function startBot() {
         });
       }
 
-      let status = await bot.sendMessage(chatId, `🔄 <b>Migration starting</b>\n🧩 Build: <code>MIGRATE-V4-LIVE</code>\n\nExact backups: ${knownJobs.length}\nMissing backup IDs: ${missingJobs.length}`, { parse_mode:"HTML" });
+      let status = await migrationWithTimeout(bot.sendMessage(chatId, `🔄 <b>Migration starting</b>\n🧩 Build: <code>MIGRATE-V6-CONTROLLED</code>\n🎛 Mode: <code>${migrateMode}</code>\n\nExact backups: ${knownJobs.length}\nMissing backup IDs: ${missingJobs.length}\n\n${migrateMode === "repair" ? "OLD bot: only missing backup IDs will be repaired." : migrateMode === "rebind" ? "NEW bot: only exact channel backups will be rebound." : "Full migration mode."}`, { parse_mode:"HTML" }), "migration start", 8000);
       let migrationStatusLastAt = 0;
       const progressBar = (done, total) => {
         if (!total) return `100%`;
@@ -2725,7 +3011,7 @@ async function startBot() {
         const now = Date.now();
         if (!force && now - migrationStatusLastAt < 4500) return;
         try {
-          await bot.editMessageText(text, { chat_id:chatId, message_id:status.message_id, parse_mode:"HTML" });
+          await migrationWithTimeout(bot.editMessageText(text, { chat_id:chatId, message_id:status.message_id, parse_mode:"HTML" }), "migration status edit", 8000);
           migrationStatusLastAt = now;
         } catch (err) {
           const desc = String(err?.response?.body?.description || err?.message || '');
@@ -2736,7 +3022,7 @@ async function startBot() {
           // If Telegram refuses to edit the old status message, do not hide the
           // migration progress. Send a fresh status message and continue editing it.
           try {
-            status = await bot.sendMessage(chatId, text, { parse_mode:"HTML" });
+            status = await migrationWithTimeout(bot.sendMessage(chatId, text, { parse_mode:"HTML" }), "migration status fallback", 8000);
             migrationStatusLastAt = now;
           } catch (_) {}
         }
@@ -2749,7 +3035,7 @@ async function startBot() {
         for (let attempt=1; attempt<=3; attempt++) {
           let fwd = null;
           try {
-            fwd = await bot.forwardMessage(chatId, STORAGE_CHANNEL_ID, channelMsgId);
+            fwd = await migrationWithTimeout(telegramFloodSafe(`migration exact #${channelMsgId}`, () => bot.forwardMessage(chatId, STORAGE_CHANNEL_ID, channelMsgId), 5), `migration exact #${channelMsgId}`);
             const info = extractFileInfo(fwd);
             if (!info) throw new Error("no file in storage message");
             return info;
@@ -2781,7 +3067,11 @@ async function startBot() {
       };
 
       // Phase 1: exact channel message references — zero guessing.
+      if (migrateMode !== "repair" && knownJobs.length) {
+        await updateMigrationStatus(`🔄 <b>Phase 1/3 — exact backups</b>\n${progressBar(0, knownJobs.length)}\nProcessed: <b>0/${knownJobs.length}</b>\n✅ Refreshed: <b>0</b>   🚫 Failed: <b>0</b>`, true);
+      }
       for (let i=0; i<knownJobs.length; i++) {
+        if (migrateMode === "repair") break;
         if (migrateStopRequested) break;
         const job = knownJobs[i];
         try {
@@ -2792,10 +3082,13 @@ async function startBot() {
           exactFailed++;
           failedLabels.push(job.label);
         }
-        if ((i+1)%10===0 || i+1===knownJobs.length) {
+        if ((i+1)%5===0 || i+1===knownJobs.length) {
           await updateMigrationStatus(`🔄 <b>Phase 1/3 — exact backups</b>\n${progressBar(i+1, knownJobs.length)}\nProcessed: <b>${i+1}/${knownJobs.length}</b>\n✅ Refreshed: <b>${refreshed}</b>   🚫 Failed: <b>${exactFailed}</b>\n🧩 Missing IDs queued: <b>${missingJobs.length}</b>`, i+1===knownJobs.length);
         }
-        await sleep(180);
+        // Migration is intentionally low-priority. Telegram heavily rate-limits
+        // repeated sends/forwards to one chat; keep enough spacing so normal
+        // lecture delivery is not starved by migration traffic.
+        await sleep(1150);
       }
 
       // Phase 2A: legacy rows that lost channel_msg_id may still have a file_id
@@ -2806,36 +3099,36 @@ async function startBot() {
       // continue to the safe storage-channel matching fallback below.
       const unresolvedMissingJobs = [];
       let remirrored = 0;
-      if (missingJobs.length && !migrateStopRequested) {
+      if (migrateMode !== "rebind" && missingJobs.length && !migrateStopRequested) {
         await updateMigrationStatus(`🧩 <b>Phase 2A/3 — repairing missing backup IDs</b>\n${progressBar(0, missingJobs.length)}\nProcessed: <b>0/${missingJobs.length}</b>\nThis works best while the OLD bot token is connected.`, true);
         for (let i=0; i<missingJobs.length; i++) {
           if (migrateStopRequested) break;
           const job = missingJobs[i];
           try {
             if (!job.file.file_id) throw new Error("missing stored file_id");
-            const stored = await saveToStorageChannel(bot, {
+            const stored = await migrationWithTimeout(saveToStorageChannel(bot, {
               file_id: job.file.file_id,
               file_unique_id: job.file.file_unique_id || "",
               file_type: job.file.file_type,
               file_name: job.file.file_name || "file",
               caption: `🔄 Migration backup • ${job.label}`,
-            });
+            }), `re-mirror ${job.label}`);
             await persistJob(job, stored, stored.channel_msg_id);
             usedChannelIds.add(Number(stored.channel_msg_id));
             remirrored++;
           } catch (_) {
             unresolvedMissingJobs.push(job);
           }
-          if ((i+1)%10===0 || i+1===missingJobs.length) {
+          if ((i+1)%5===0 || i+1===missingJobs.length) {
             await updateMigrationStatus(`🧩 <b>Phase 2A/3 — stored-ID repair</b>\n${progressBar(i+1, missingJobs.length)}\nProcessed: <b>${i+1}/${missingJobs.length}</b>\n✅ Re-mirrored: <b>${remirrored}</b>   🔎 Unresolved so far: <b>${unresolvedMissingJobs.length}</b>`, i+1===missingJobs.length);
           }
-          await sleep(160);
+          await sleep(1150);
         }
       }
 
       // Phase 2B: rows whose stored file_id is not usable by the current token.
       // Scan the storage channel and recover only unambiguous matches.
-      if (unresolvedMissingJobs.length && !migrateStopRequested) {
+      if (migrateMode === "full" && unresolvedMissingJobs.length && !migrateStopRequested) {
         await updateMigrationStatus(`🔎 <b>Phase 2B/3 — scanning storage channel</b>\nUnresolved records: <b>${unresolvedMissingJobs.length}</b>\nFinding safe unique matches...`, true);
 
         let probe = null;
@@ -2852,7 +3145,7 @@ async function startBot() {
             try {
               for (let attempt=1; attempt<=3; attempt++) {
                 try {
-                  fwd = await bot.forwardMessage(chatId, STORAGE_CHANNEL_ID, id);
+                  fwd = await migrationWithTimeout(telegramFloodSafe(`migration scan #${id}`, () => bot.forwardMessage(chatId, STORAGE_CHANNEL_ID, id), 5), `migration scan #${id}`);
                   break;
                 } catch (err) {
                   const wait = retryAfterMs(err);
@@ -2870,7 +3163,7 @@ async function startBot() {
             if (id % 25 === 0 || id === maxId) {
               await updateMigrationStatus(`🔎 <b>Phase 2B/3 — scanning storage channel</b>\n${progressBar(id, maxId)}\nScanned: <b>${id}/${maxId}</b> channel messages\n📦 File candidates found: <b>${channelFiles.length}</b>\n🔎 Records waiting for match: <b>${unresolvedMissingJobs.length}</b>`, id===maxId);
             }
-            await sleep(90);
+            await sleep(1150);
           }
 
           if (migrateStopRequested) {
@@ -2947,14 +3240,16 @@ async function startBot() {
       }
 
       const wasStopped = migrateStopRequested;
-      let summary = `${wasStopped ? '🛑 <b>Migration stopped safely</b>' : '✅ <b>Migration complete</b>'}\n\n` +
+      let summary = `${wasStopped ? '🛑 <b>Migration stopped safely</b>' : '✅ <b>Migration complete</b>'}\n🧩 Build: <code>MIGRATE-V6-CONTROLLED</code>\n🎛 Mode: <code>${migrateMode}</code>\n\n` +
         `🔁 Exact file IDs refreshed: <b>${refreshed}</b>\n` +
         `🧩 Missing IDs re-mirrored from stored file_id: <b>${remirrored}</b>\n` +
         `🛠 Missing channel IDs recovered by channel match: <b>${recovered}</b>\n` +
         `🚫 Exact references failed: <b>${exactFailed}</b>\n` +
         `⚠️ Ambiguous (not guessed): <b>${ambiguous}</b>\n` +
         `📛 No safe channel match: <b>${notFound}</b>`;
-      if (wasStopped) summary += `\n\n✅ Everything successfully migrated before the stop request has been kept. Run <code>/migrate</code> again later to continue remaining records.`;
+      if (migrateMode === "repair" && !wasStopped) summary += `\n\n➡️ OLD-bot repair pass done. Switch to the NEW bot token, then run <code>/migrate rebind</code>.`;
+      if (migrateMode === "rebind" && !wasStopped) summary += `\n\n✅ Exact channel backups are now rebound to the CURRENT bot token.`;
+      if (wasStopped) summary += `\n\n✅ Everything successfully migrated before the stop request has been kept. Run the same migrate mode again later to continue.`;
       if (failedLabels.length) summary += `\n\n🚫 <b>Broken channel refs</b>\n${failedLabels.slice(0,25).map(esc).join(", ")}${failedLabels.length>25?"…":""}`;
       if (ambiguousLabels.length) summary += `\n\n⚠️ <b>Ambiguous — re-upload/manual fix</b>\n${ambiguousLabels.slice(0,25).map(esc).join(", ")}${ambiguousLabels.length>25?"…":""}`;
       if (noMatchLabels.length) summary += `\n\n📛 <b>No safe match — likely no storage backup</b>\n${noMatchLabels.slice(0,25).map(esc).join(", ")}${noMatchLabels.length>25?"…":""}`;
@@ -3404,47 +3699,21 @@ async function startBot() {
   // lecture, as before. A document (PDF/notes file) is special-cased: if it
   // arrives right after a video in the same session, it's attached as THAT
   // lecture's notes link instead of becoming its own separate lecture entry —
-  // PDF-only uploads fill the first existing lecture missing notes; a new video
-  // immediately followed by its PDF still pairs with that video.
+  // this is what lets "video then PDF" pairs auto-save as one lecture.
   async function handleAutoLectureFile(bot, chatId, stored, code, link) {
-    const scope = {
-      batchId: autoLectureSession.batchId,
-      subjectId: autoLectureSession.subjectId,
-      chapterId: autoLectureSession.chapterId,
-      unitId: autoLectureSession.unitId
-    };
-    const loc = autoLectureSession.unitName
-      ? `${autoLectureSession.subjectName} › ${autoLectureSession.chapterName} › ${autoLectureSession.unitName}`
-      : `${autoLectureSession.subjectName} › ${autoLectureSession.chapterName}`;
-
-    if (stored.file_type === "document") {
-      // Strict sequential PDF fill: ALWAYS choose the first lecture with empty
-      // notes in the selected chapter/unit. Do not prioritize a just-uploaded
-      // video: that previously caused PDF #1 to go to Lecture 2 while Lecture 1
-      // remained empty, reversing the user's intended PDF order.
-      const target = autoFindFirstMissingNotes(scope);
-      if (!target) {
-        await bot.sendMessage(chatId, `ℹ️ <b>No empty Notes slots found.</b>\nAll existing lectures in this chapter/unit already have notes, or there are no video lectures here.\n\n📁 Saved PDF: ${esc(stored.file_name)}\n🔗 <code>${link}</code>\n\nNo existing lecture was overwritten, and no PDF-only lecture was created.`, { parse_mode: "HTML" });
-        return;
-      }
-      await autoSetLectureNotes({ ...scope, lectureId: target.lectureId, notes: code });
-      autoLectureSession.lastLectureId = target.lectureId;
-      autoLectureSession.lastActionType = "notes";
-      courseRoutes.saveAutoSession && courseRoutes.saveAutoSession();
-      const next = autoFindFirstMissingNotes(scope);
-      await bot.sendMessage(chatId, `📎 <b>Notes Attached!</b>\n📖 <b>${esc(target.lectureName)}</b> (#${target.lectureNumber})\n📁 ${esc(stored.file_name)}\n📍 ${esc(loc)}\n🔗 <code>${link}</code>\n\n${next ? '📨 Next PDF → ' + esc(next.lectureName) + ' (#' + next.lectureNumber + ')' : '✅ No more lectures with missing notes in this chapter/unit.'}\n↩️ /undo — remove this notes attachment\n➡️ /nextchapter or /nextunit — change location`, { parse_mode: "HTML" });
-      return;
+    if (stored.file_type === "document" && autoLectureSession.lastLectureId) {
+      await autoSetLectureNotes({ batchId: autoLectureSession.batchId, subjectId: autoLectureSession.subjectId, chapterId: autoLectureSession.chapterId, unitId: autoLectureSession.unitId, lectureId: autoLectureSession.lastLectureId, notes: code });
+      autoLectureSession.lastActionType = "notes"; courseRoutes.saveAutoSession && courseRoutes.saveAutoSession();
+      const loc = autoLectureSession.unitName ? `${autoLectureSession.subjectName} › ${autoLectureSession.chapterName} › ${autoLectureSession.unitName}` : `${autoLectureSession.subjectName} › ${autoLectureSession.chapterName}`;
+      await bot.sendMessage(chatId, `📎 <b>Notes Attached!</b>\n📖 Lecture ${autoLectureSession.lectureCount}\n📁 ${stored.file_name}\n📍 ${loc}\n🔗 <code>${link}</code>\n\n📨 Send the next video for <b>Lecture ${autoLectureSession.lectureCount + 1}</b>\n↩️ /undo — if this was a mistake\n➡️ /nextchapter — move to next chapter\n➡️ /nextunit — move to next unit`, { parse_mode: "HTML" });
+    } else {
+      const lNum = autoLectureSession.lectureCount + 1; const lName = `Lecture ${lNum}`;
+      const lecId = await autoAddLecture({ batchId: autoLectureSession.batchId, subjectId: autoLectureSession.subjectId, chapterId: autoLectureSession.chapterId, unitId: autoLectureSession.unitId, name: lName, link: code });
+      autoLectureSession.lectureCount = lNum; autoLectureSession.lastLectureId = lecId; autoLectureSession.lastActionType = "lecture"; courseRoutes.saveAutoSession && courseRoutes.saveAutoSession();
+      const loc = autoLectureSession.unitName ? `${autoLectureSession.subjectName} › ${autoLectureSession.chapterName} › ${autoLectureSession.unitName}` : `${autoLectureSession.subjectName} › ${autoLectureSession.chapterName}`;
+      const hint = stored.file_type === "document" ? "" : "📎 Send a PDF next to attach it as this lecture's notes, or ";
+      await bot.sendMessage(chatId, `✅ <b>Auto-Saved!</b>\n📖 <b>${lName}</b>\n📁 ${stored.file_name}\n📍 ${loc}\n🔗 <code>${link}</code>\n\n${hint}📨 Send the next video for <b>Lecture ${lNum + 1}</b>\n↩️ /undo — if this was a mistake\n➡️ /nextchapter — move to next chapter\n➡️ /nextunit — move to next unit`, { parse_mode: "HTML" });
     }
-
-    // Video (and other non-document media) continue creating new lectures.
-    const lNum = autoLectureSession.lectureCount + 1;
-    const lName = `Lecture ${lNum}`;
-    const lecId = await autoAddLecture({ ...scope, name: lName, link: code });
-    autoLectureSession.lectureCount = lNum;
-    autoLectureSession.lastLectureId = lecId;
-    autoLectureSession.lastActionType = "lecture";
-    courseRoutes.saveAutoSession && courseRoutes.saveAutoSession();
-    await bot.sendMessage(chatId, `✅ <b>Auto-Saved!</b>\n📖 <b>${lName}</b>\n📁 ${esc(stored.file_name)}\n📍 ${esc(loc)}\n🔗 <code>${link}</code>\n\n📎 Incoming PDFs fill the FIRST lecture with missing notes in this chapter/unit (Lecture 1 onward).\n↩️ /undo — if this was a mistake\n➡️ /nextchapter — move to next chapter\n➡️ /nextunit — move to next unit`, { parse_mode: "HTML" });
   }
 
   const fileQueues=new Map();
@@ -3466,8 +3735,9 @@ async function startBot() {
         if(session){session.files.push(fileInfo);return bot.editMessageText(`✅ File ${session.files.length} added: ${fileInfo.file_name}\n📦 Total: ${session.files.length}\n\nSend more or /done`,{chat_id:chatId,message_id:processing.message_id});}
         const stored=await saveToStorageChannel(bot,fileInfo); stored.file_name=cleanFileName(stored.file_name);
         const code=getUniqueCode(); const id=db.generateId();
+        // Save to SQLite first; the atomic pending queue will mirror to Mongo.
         db.fileRecord.create({id,code,file_id:stored.file_id,file_unique_id:stored.file_unique_id||"",file_type:stored.file_type,file_name:stored.file_name,uploaded_by:userId,channel_msg_id:stored.channel_msg_id||null});
-        FileRecord.create({code,file_id:stored.file_id,file_unique_id:stored.file_unique_id||"",file_type:stored.file_type,file_name:stored.file_name,uploaded_by:userId,expires_at:null,channel_msg_id:stored.channel_msg_id||null}).catch(()=>{});
+        triggerLectureBackup();
         const link=`https://t.me/${BOT_USERNAME}?start=${code}`;
         await bot.deleteMessage(chatId,processing.message_id);
         if(autoLectureSession&&autoLectureSession.active){
@@ -3536,8 +3806,9 @@ async function startBot() {
       try {
         const stored=await saveToStorageChannel(bot,fileInfo); stored.file_name=cleanFileName(stored.file_name);
         const code=getUniqueCode(); const id=db.generateId();
+        // Save to SQLite first; the atomic pending queue will mirror to Mongo.
         db.fileRecord.create({id,code,file_id:stored.file_id,file_unique_id:stored.file_unique_id||"",file_type:stored.file_type,file_name:stored.file_name,uploaded_by:userId,channel_msg_id:stored.channel_msg_id||null});
-        FileRecord.create({code,file_id:stored.file_id,file_unique_id:stored.file_unique_id||"",file_type:stored.file_type,file_name:stored.file_name,uploaded_by:userId,expires_at:null,channel_msg_id:stored.channel_msg_id||null}).catch(()=>{});
+        triggerLectureBackup();
         const link=`https://t.me/${BOT_USERNAME}?start=${code}`;
         await bot.deleteMessage(chatId,processing.message_id);
         if(autoLectureSession&&autoLectureSession.active){
