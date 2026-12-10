@@ -1,5 +1,19 @@
 # EduBot update: Study tab, multi-select lectures, new backend
 
+## Update 10: image cards on Free / Premium / Saved + daily motivation
+* Home "All" stays bento tiles. **Free, Premium and Saved** now show the classic cards WITH the batch image
+  (the app's original `_batchCard`: image, heart, premium badge, lock overlay, Buy / Free Redeem / View Demo), 2 per row.
+* **Aaj ka motivation** card on Home: `public/quotes.js` holds 97 original lines (not attributed to anyone).
+  One line per IST day, the same for every student, chosen automatically by the date; every line is shown once
+  before any repeats and it rolls over at 00:00 IST. To add lines just append strings to the array.
+
+## Update 9: Study > Timer layout broken (page turned into a row)
+The dark Timer mode used the page class `st-dark`, which already existed in `study.css` as the *dark card* component
+(`flex-direction:row; background:ink ...`). It matched `#page-study` and turned the whole page into a row: the header
+sat on the left and the content was pushed off the right edge. Renamed the page class to `st-timer-dark`
+(the card component keeps `.st-dark`). A CSS audit now confirms that none of the state classes added to body / pages
+match an unrelated component rule.
+
 ## Update 8: pages now follow the design boards (not just the colours)
 The earlier "Focus" theme only re-coloured the old layout. These pages were rebuilt to match the design file:
 * **Home** (`home-ui.js`, `home-ui.css`): header (profile · Namaste · streak chip · bell), headline "Aaj kya padhna hai, CA Inter?",

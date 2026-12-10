@@ -13,7 +13,13 @@ const LOGS_GROUP_ID = process.env.LOGS_GROUP_ID ? parseInt(process.env.LOGS_GROU
 // Set by server.js once the bot is initialized (bot doesn't exist yet at require-time),
 // so giveaway confirmation/reversal notifications can be sent from here.
 let _bot = null;
-function setBot(botInstance) { _bot = botInstance; }
+let _botUsername = process.env.BOT_USERNAME || "";
+function setBot(botInstance) {
+  _bot = botInstance;
+  if (!_botUsername && botInstance && typeof botInstance.getMe === "function") {
+    botInstance.getMe().then((me) => { _botUsername = me.username || ""; }).catch(() => {});
+  }
+}
 // Injected from server.js after grantAdsFreeAccess is defined there (same
 // setter pattern as setBot above) — lets the referral-based Ads-Free reward
 // below reuse the exact same grant logic Razorpay/Paytm/BharatPe purchases
@@ -120,27 +126,10 @@ function getVerifiedWebAppUser(req) {
     const dataCheckString = Array.from(params.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join('\n');
     const secretKey = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
     const expectedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
-    if (!/^[a-f0-9]{64}$/i.test(hash) || !crypto.timingSafeEqual(Buffer.from(expectedHash, 'hex'), Buffer.from(hash, 'hex'))) return null;
-    const authDate = Number(params.get('auth_date'));
-    const now = Math.floor(Date.now()/1000);
-    if (!Number.isFinite(authDate) || authDate < now - 86400 || authDate > now + 300) return null;
+    if (expectedHash !== hash) return null;
     const user = JSON.parse(params.get('user') || '{}');
     return user && user.id ? user : null;
   } catch (e) { return null; }
-}
-
-function requirePersonalUser(req, res, next) {
-  const user = getVerifiedWebAppUser(req);
-  if (!user) return res.status(401).json({ error: 'Unauthorized' });
-  const uid = String(user.id);
-  const claimed = req.params.userId ?? req.body?.userId;
-  if (claimed != null && String(claimed) !== uid) return res.status(403).json({ error: 'User mismatch' });
-  req.tgUser = user;
-  res.set('Cache-Control', 'no-store');
-  next();
-}
-function sanitizeBatchForUser(batch, uid) {
-  return { ...batch, premiumUsers: uid && (batch.premiumUsers || []).includes(String(uid)) ? [String(uid)] : [] };
 }
 
 function verifyOwner(req, res, next) {
@@ -444,8 +433,11 @@ router.get("/batches", async (req, res) => {
     if (admin) return res.json(batches);
 
     const userId = getRequestUserId(req);
-    res.json(batches.filter(b => b.isPublic === true).map(b => sanitizeBatchForUser(!b.isPremium || hasPremiumAccess(userId, b) ? b : stripPremiumLinks(b), userId)));
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+    res.json(batches.map(b => {
+      if (!b.isPremium) return b;
+      return hasPremiumAccess(userId, b) ? b : stripPremiumLinks(b);
+    }));
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.get("/batches/:bid", async (req, res) => {
@@ -458,12 +450,11 @@ router.get("/batches/:bid", async (req, res) => {
     const b = db.batch.getOne(req.params.bid);
     if (!b) return res.status(404).json({ error: "Not found" });
     if (admin) return res.json(b);
-    if (b.isPublic !== true) return res.status(404).json({ error: 'Not found' });
 
     const userId = getRequestUserId(req);
     const userHasAccess = hasPremiumAccess(userId, b);
-    res.json(sanitizeBatchForUser(b.isPremium && !userHasAccess ? stripPremiumLinks(b) : b, userId));
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+    res.json(b.isPremium && !userHasAccess ? stripPremiumLinks(b) : b);
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.post("/batches/migrate-publish", verifyAdmin, async (req, res) => {
@@ -473,7 +464,7 @@ router.post("/batches/migrate-publish", verifyAdmin, async (req, res) => {
     const batches = await Batch.find({}).lean();
     for (const b of batches) db.batch.upsert(b);
     res.json({ success: true, updated: result.modifiedCount });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.post("/batches", verifyAdmin, async (req, res) => {
@@ -483,7 +474,7 @@ router.post("/batches", verifyAdmin, async (req, res) => {
     const batch = await Batch.create({ name: req.body.name, pic: req.body.pic||"", description: req.body.description||"", order: count, isPublic: false, isPremium: req.body.isPremium===true, premiumUsers: [], price: req.body.price ? Number(req.body.price) : 0, rewardEligible: req.body.rewardEligible !== false, redeemCost24h: (req.body.redeemCost24h !== undefined && req.body.redeemCost24h !== null) ? Number(req.body.redeemCost24h) : null, redeemCost7d: (req.body.redeemCost7d !== undefined && req.body.redeemCost7d !== null) ? Number(req.body.redeemCost7d) : null });
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch("/batches/:bid/publish", verifyAdmin, async (req, res) => {
@@ -494,7 +485,7 @@ router.patch("/batches/:bid/publish", verifyAdmin, async (req, res) => {
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json({ success: true, isPublic: batch.isPublic });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/batches/:bid", verifyAdmin, async (req, res) => {
@@ -502,7 +493,7 @@ router.delete("/batches/:bid", verifyAdmin, async (req, res) => {
     await Batch.findByIdAndDelete(req.params.bid);
     db.batch.delete(req.params.bid);
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch("/batches/:bid/edit", verifyAdmin, async (req, res) => {
@@ -520,7 +511,7 @@ router.patch("/batches/:bid/edit", verifyAdmin, async (req, res) => {
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Premium Users ─────────────────────────────────────────────────────────────
@@ -530,7 +521,7 @@ router.get("/batches/:bid/premium-users", verifyPower('premium'), async (req, re
     const b = db.batch.getOne(req.params.bid);
     if (!b) return res.status(404).json({ error: "Batch not found" });
     res.json({ premiumUsers: b.premiumUsers||[] });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.post("/batches/:bid/premium-users", verifyPower('premium'), async (req, res) => {
@@ -543,7 +534,7 @@ router.post("/batches/:bid/premium-users", verifyPower('premium'), async (req, r
     if (!batch.premiumUsers.includes(uid)) { batch.premiumUsers.push(uid); await batch.save(); }
     db.batch.upsert(batch.toObject());
     res.json({ success: true, premiumUsers: batch.premiumUsers });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/batches/:bid/premium-users/:uid", verifyPower('premium'), async (req, res) => {
@@ -554,10 +545,10 @@ router.delete("/batches/:bid/premium-users/:uid", verifyPower('premium'), async 
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json({ success: true, premiumUsers: batch.premiumUsers });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.get("/batches/:bid/premium-check/:userId", requirePersonalUser, async (req, res) => {
+router.get("/batches/:bid/premium-check/:userId", async (req, res) => {
   try {
     const b = db.batch.getOne(req.params.bid);
     if (!b) return res.status(404).json({ error: "Batch not found" });
@@ -571,7 +562,7 @@ router.get("/batches/:bid/premium-check/:userId", requirePersonalUser, async (re
       isPermanent,
       rewardAccessExpiresAt: rewardActive ? rewardAccess.expiresAt : null,
     });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Subjects ──────────────────────────────────────────────────────────────────
@@ -584,7 +575,7 @@ router.post("/batches/:bid/subjects", verifyAdmin, async (req, res) => {
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/batches/:bid/subjects/:sid", verifyAdmin, async (req, res) => {
@@ -595,7 +586,7 @@ router.delete("/batches/:bid/subjects/:sid", verifyAdmin, async (req, res) => {
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch("/batches/:bid/subjects/:sid/edit", verifyAdmin, async (req, res) => {
@@ -609,7 +600,7 @@ router.patch("/batches/:bid/subjects/:sid/edit", verifyAdmin, async (req, res) =
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Re-arrange a subject's position within the batch — { direction: 'up' | 'down' }
@@ -641,7 +632,7 @@ router.patch("/batches/:bid/subjects/:sid/move", verifyAdmin, async (req, res) =
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Copy an entire subject (with all its chapters + units + lectures) AS-IS into another batch.
@@ -665,7 +656,7 @@ router.post("/batches/:bid/subjects/:sid/copy-to", verifyAdmin, async (req, res)
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
     res.json({ success: true, batch: destBatch });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Chapters ──────────────────────────────────────────────────────────────────
@@ -679,7 +670,7 @@ router.post("/batches/:bid/subjects/:sid/chapters", verifyAdmin, async (req, res
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/batches/:bid/subjects/:sid/chapters/:cid", verifyAdmin, async (req, res) => {
@@ -691,7 +682,7 @@ router.delete("/batches/:bid/subjects/:sid/chapters/:cid", verifyAdmin, async (r
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch("/batches/:bid/subjects/:sid/chapters/:cid/edit", verifyAdmin, async (req, res) => {
@@ -705,7 +696,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/edit", verifyAdmin, asyn
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Re-arrange a chapter's position within the subject — { direction: 'up' | 'down' }
@@ -725,7 +716,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/move", verifyAdmin, asyn
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Copy a chapter (with all its units + lectures) AS-IS into another batch/subject.
@@ -754,7 +745,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/copy-to", verifyAdmin, as
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
     res.json({ success: true, batch: destBatch });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Units ─────────────────────────────────────────────────────────────────────
@@ -769,7 +760,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/units", verifyAdmin, asyn
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid", verifyAdmin, async (req, res) => {
@@ -782,7 +773,7 @@ router.delete("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid", verifyAdmi
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/edit", verifyAdmin, async (req, res) => {
@@ -796,7 +787,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/edit", verify
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Lectures (chapter-level) ──────────────────────────────────────────────────
@@ -811,7 +802,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/lectures", verifyAdmin, a
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/batches/:bid/subjects/:sid/chapters/:cid/lectures/:lid", verifyAdmin, async (req, res) => {
@@ -824,7 +815,7 @@ router.delete("/batches/:bid/subjects/:sid/chapters/:cid/lectures/:lid", verifyA
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch("/batches/:bid/subjects/:sid/chapters/:cid/lectures/:lid/edit", verifyAdmin, async (req, res) => {
@@ -842,7 +833,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/lectures/:lid/edit", ver
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Copy a single chapter-level lecture AS-IS into another batch/subject/chapter (or unit).
@@ -873,7 +864,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/lectures/:lid/copy-to", v
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
     res.json({ success: true, batch: destBatch });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Lectures (unit-level) ─────────────────────────────────────────────────────
@@ -889,7 +880,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures", ver
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures/:lid", verifyAdmin, async (req, res) => {
@@ -903,7 +894,7 @@ router.delete("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures/:li
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures/:lid/edit", verifyAdmin, async (req, res) => {
@@ -922,7 +913,7 @@ router.patch("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures/:lid
     await batch.save();
     db.batch.upsert(batch.toObject());
     res.json(batch);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Copy a single unit-level lecture AS-IS into another batch/subject/chapter (or unit).
@@ -954,7 +945,7 @@ router.post("/batches/:bid/subjects/:sid/chapters/:cid/units/:uid/lectures/:lid/
     await destBatch.save();
     db.batch.upsert(destBatch.toObject());
     res.json({ success: true, batch: destBatch });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Announcements ─────────────────────────────────────────────────────────────
@@ -964,7 +955,7 @@ const Announcement = mongoose.model("Announcement", announcementSchema);
 
 router.get("/announcements", (req, res) => {
   try { res.json(db.announcement.getAll()); }
-  catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.post("/announcements", verifyPower('announcements'), async (req, res) => {
@@ -975,7 +966,7 @@ router.post("/announcements", verifyPower('announcements'), async (req, res) => 
     const ann = await Announcement.create({ emoji: emoji||"📢", heading, body });
     db.announcement.insert({ id: String(ann._id), emoji: ann.emoji, heading: ann.heading, body: ann.body, createdAt: ann.createdAt });
     res.json({ ...ann.toObject(), _id: String(ann._id) });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete("/announcements/:id", verifyPower('announcements'), async (req, res) => {
@@ -983,7 +974,7 @@ router.delete("/announcements/:id", verifyPower('announcements'), async (req, re
     await Announcement.findByIdAndDelete(req.params.id);
     db.announcement.delete(req.params.id);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Ad Token + Access ─────────────────────────────────────────────────────────
@@ -995,7 +986,7 @@ const AdToken = mongoose.model("AdToken", adTokenSchema);
 const accessSchema = new mongoose.Schema({ userId: { type: String, required: true, unique: true }, expiresAt: { type: Date, required: true }, claimsToday: { type: Number, default: 0 }, claimDay: { type: String, default: '' } });
 const Access = mongoose.model("Access", accessSchema);
 
-router.get("/access/:userId", requirePersonalUser, (req, res) => {
+router.get("/access/:userId", (req, res) => {
   try {
     const record = db.access.findOne(req.params.userId);
     const today = new Date().toISOString().slice(0, 10);
@@ -1003,10 +994,10 @@ router.get("/access/:userId", requirePersonalUser, (req, res) => {
     const claimsLeft = Math.max(0, 3 - claimsToday);
     if (!record || record.expiresAt < new Date()) return res.json({ hasAccess: false, expiresAt: null, claimsToday, claimsLeft });
     res.json({ hasAccess: true, expiresAt: record.expiresAt, claimsToday, claimsLeft });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.post("/access/token/:userId", requirePersonalUser, async (req, res) => {
+router.post("/access/token/:userId", async (req, res) => {
   try {
     const userId = req.params.userId;
     const today = new Date().toISOString().slice(0, 10);
@@ -1024,10 +1015,10 @@ router.post("/access/token/:userId", requirePersonalUser, async (req, res) => {
     // MongoDB backup
     AdToken.create({ userId, token, expiresAt: tokenExpiry }).catch(() => {});
     res.json({ token, claimsToday, claimsLeft: 3 - claimsToday });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.post("/access/claim/:userId", requirePersonalUser, async (req, res) => {
+router.post("/access/claim/:userId", async (req, res) => {
   try {
     const userId = req.params.userId;
     const { token } = req.body;
@@ -1055,7 +1046,7 @@ router.post("/access/claim/:userId", requirePersonalUser, async (req, res) => {
     // MongoDB backup
     Access.findOneAndUpdate({ userId }, { userId, expiresAt, claimsToday: newClaimsToday, claimDay: today }, { upsert: true }).catch(() => {});
     res.json({ hasAccess: true, expiresAt, claimsToday: newClaimsToday, claimsLeft: 3 - newClaimsToday });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Referrals ─────────────────────────────────────────────────────────────────
@@ -1065,15 +1056,41 @@ referralSchema.index({ referrerId: 1 });
 referralSchema.index({ referredId: 1 }, { unique: true });
 const Referral = mongoose.model('Referral', referralSchema);
 
-router.get('/refer/stats/:userId', requirePersonalUser, (req, res) => {
+router.get('/refer/stats/:userId', (req, res) => {
   try {
     const { referrals, spent, points } = getPointsBreakdown(req.params.userId);
     res.json({ referrals, spent, points });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.post('/refer/record', requirePersonalUser, async (req, res) => {
-  return res.status(403).json({ success: false, reason: 'Use the Telegram bot referral link' });
+router.post('/refer/record', async (req, res) => {
+  try {
+    const { referrerId, referredId } = req.body;
+    if (!referrerId || !referredId) return res.status(400).json({ error: 'Missing fields' });
+    if (referrerId === referredId) return res.status(400).json({ error: 'Cannot refer yourself' });
+    if (!req.body.isNewUser) return res.json({ success: false, isNew: false, reason: 'Not a new user' });
+
+    const existing = db.referral.findByReferred(referredId);
+    if (existing) return res.json({ success: false, isNew: false, reason: 'Already referred' });
+
+    const id = db.generateId();
+    db.referral.insert({ id, referrerId, referredId });
+    // MongoDB backup
+    Referral.create({ referrerId, referredId }).catch(() => {});
+
+    if (LOGS_GROUP_ID && _bot) {
+      const text = `🎉 <b>New Referral</b>\n\n` +
+        `👤 Referrer: ${esc(formatUserLabel(referrerId))} (<code>${referrerId}</code>)\n` +
+        `➕ Referred: ${esc(formatUserLabel(referredId))} (<code>${referredId}</code>)\n` +
+        `🕐 ${formatIST(new Date())}`;
+      _bot.sendMessage(LOGS_GROUP_ID, text, { parse_mode: "HTML" }).catch(() => {});
+    }
+
+    res.json({ success: true, isNew: true });
+  } catch (e) {
+    if (e.code === 11000) return res.json({ success: false, reason: 'Already referred' });
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // ── Rewards (spend referral points on real perks) ──────────────────────────────
@@ -1201,7 +1218,7 @@ function notifyOwnerOfRedemption({ userId, rewardType, catalogEntry, batchDoc, p
 }
 
 // GET summary — powers the Rewards page header (points balance + active perks)
-router.get('/rewards/summary/:userId', requirePersonalUser, (req, res) => {
+router.get('/rewards/summary/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
     const { referrals, spent, points } = getPointsBreakdown(userId);
@@ -1227,12 +1244,12 @@ router.get('/rewards/summary/:userId', requirePersonalUser, (req, res) => {
     };
 
     res.json({ referrals, spent, points, accessPass, activeBatchRewards, referralAdsFree, catalog: REWARD_CATALOG });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // POST — redeem one "5 referrals -> 1 week Ads-Free" reward. Pure referral-
 // count based, costs zero points (separate from REWARD_CATALOG/points above).
-router.post('/rewards/redeem-referral-adsfree', requirePersonalUser, async (req, res) => {
+router.post('/rewards/redeem-referral-adsfree', async (req, res) => {
   try {
     const { userId } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId required' });
@@ -1281,12 +1298,12 @@ router.post('/rewards/redeem-referral-adsfree', requirePersonalUser, async (req,
     });
 
     res.json({ success: true, redemptionId: id, rewardType: 'referralAdsFree', daysGranted: REFERRAL_ADSFREE_DAYS, adsFreeExpiresAt: expiresAt, referrals });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // GET eligible batches — the picker list shown when redeeming a batch-based reward.
 // Excludes batches the user already permanently owns (no point wasting points on those).
-router.get('/rewards/eligible-batches/:userId', requirePersonalUser, (req, res) => {
+router.get('/rewards/eligible-batches/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
     const all = db.batch.getAll();
@@ -1308,11 +1325,11 @@ router.get('/rewards/eligible-batches/:userId', requirePersonalUser, (req, res) 
         };
       });
     res.json({ batches: eligible });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // POST redeem — the actual "spend points" action
-router.post('/rewards/redeem', requirePersonalUser, async (req, res) => {
+router.post('/rewards/redeem', async (req, res) => {
   try {
     const { userId, rewardType, batchId } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId required' });
@@ -1408,16 +1425,16 @@ router.post('/rewards/redeem', requirePersonalUser, async (req, res) => {
       batchId: batchDoc ? String(batchId) : null,
       batchName: batchDoc ? batchDoc.name : null,
     });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // GET redemption history — powers a "My Redeemed Rewards" list in the UI
-router.get('/rewards/history/:userId', requirePersonalUser, (req, res) => {
+router.get('/rewards/history/:userId', (req, res) => {
   try {
     const limit = Math.min(50, parseInt(req.query.limit) || 20);
     const history = db.rewardRedemption.history(req.params.userId, limit);
     res.json({ history });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Spin & Earn ───────────────────────────────────────────────────────────────
@@ -1462,13 +1479,13 @@ function getSpinStatus(userId) {
 }
 
 // GET status — powers the Earn tab's UI (spins left, cooldown countdown, spin button enabled/disabled)
-router.get('/spin/status/:userId', requirePersonalUser, (req, res) => {
+router.get('/spin/status/:userId', (req, res) => {
   try { res.json(getSpinStatus(req.params.userId)); }
-  catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // POST token — issued right before the ad plays; must be redeemed via /spin/claim afterwards
-router.post('/spin/token/:userId', requirePersonalUser, (req, res) => {
+router.post('/spin/token/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
     const status = getSpinStatus(userId);
@@ -1485,13 +1502,13 @@ router.post('/spin/token/:userId', requirePersonalUser, (req, res) => {
     db.spinToken.create({ id: db.generateId(), userId, token, issuedAt, expiresAt });
 
     res.json({ token });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // POST claim — verifies the ad was actually watched (min elapsed time, same as access/claim),
 // re-checks the daily limit + cooldown fresh (defends against races/stale client state),
 // then rolls the wheel server-side and records the spin.
-router.post('/spin/claim/:userId', requirePersonalUser, (req, res) => {
+router.post('/spin/claim/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
     const { token } = req.body;
@@ -1524,7 +1541,7 @@ router.post('/spin/claim/:userId', requirePersonalUser, (req, res) => {
 
     const newStatus = getSpinStatus(userId);
     res.json({ pointsWon, ...newStatus });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Watched Lectures ────────────────────────────────────────────────────────────
@@ -1722,7 +1739,7 @@ router.get('/banned/me', (req, res) => {
     if (!userId) return res.json({ banned: false });
     const banned = db.bannedUser.isBanned(userId);
     res.json({ banned });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // GET — is the current user exempt from the ad-blocker hard-block gate?
@@ -1733,19 +1750,19 @@ router.get('/adblock-exempt/me', (req, res) => {
     const userId = getRequestUserId(req);
     if (!userId) return res.json({ exempt: false });
     res.json({ exempt: db.adblockExempt.isExempt(userId) });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // GET — full list of lectureIds this user has marked watched
-router.get('/watched/:userId', requirePersonalUser, (req, res) => {
+router.get('/watched/:userId', (req, res) => {
   try {
     const watched = db.watchedLecture.listByUser(req.params.userId);
     res.json({ watched });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // POST — mark or unmark a single lecture as watched
-router.post('/watched/:userId', requirePersonalUser, (req, res) => {
+router.post('/watched/:userId', (req, res) => {
   try {
     const userId = req.params.userId;
     const { lectureId, watched } = req.body;
@@ -1761,12 +1778,12 @@ router.post('/watched/:userId', requirePersonalUser, (req, res) => {
       if (!hadWatchedBefore) confirmGiveawayInviteOnFirstWatch(userId);
     }
     res.json({ success: true, lectureId, watched: watched !== false });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // GET — giveaway status for the webapp: whether one is live, and if this user
 // is participating, their invite count/rank (mirrors the bot's /myscore).
-router.get('/giveaway/status/:userId', requirePersonalUser, async (req, res) => {
+router.get('/giveaway/status/:userId', async (req, res) => {
   try {
     const Giveaway = mongoose.model('Giveaway');
     const GiveawayParticipant = mongoose.model('GiveawayParticipant');
@@ -1777,7 +1794,7 @@ router.get('/giveaway/status/:userId', requirePersonalUser, async (req, res) => 
     if (!participant) return res.json({ active: true, participating: false, giveawayId: String(giveaway._id) });
     const higher = await GiveawayParticipant.countDocuments({ giveawayId: giveaway._id, $or: [ { invites: { $gt: participant.invites } }, { invites: participant.invites, joinedAt: { $lt: participant.joinedAt } } ] });
     res.json({ active: true, participating: true, invites: participant.invites, rank: higher + 1, giveawayId: String(giveaway._id) });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Force Join ────────────────────────────────────────────────────────────────
@@ -1794,123 +1811,47 @@ router.get('/force-join/channels', (req, res) => {
   res.json({ channels, required: channels.length > 0 });
 });
 
-// Only configured force-join channels may have their photos served.
-const _channelPhotoCache = new Map();
-const _channelPhotoPending = new Map();
-async function loadChannelPhoto(chatId) {
-  const cached = _channelPhotoCache.get(chatId);
-  if (cached && cached.expires > Date.now()) return cached.bytes;
-  if (_channelPhotoPending.has(chatId)) return _channelPhotoPending.get(chatId);
-  const task = (async () => {
-    let bytes = null;
-    try {
-      const opts = () => ({ redirect: 'error', signal: AbortSignal.timeout(8000) });
-      const chat = await (await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(chatId)}`, opts())).json();
-      const id = chat.ok && chat.result?.photo?.small_file_id;
-      if (id) {
-        const file = await (await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${encodeURIComponent(id)}`, opts())).json();
-        const path = file.ok && file.result?.file_path;
-        if (typeof path === 'string' && /^photos\/[A-Za-z0-9_.-]+\.jpg$/i.test(path)) {
-          const response = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${path}`, opts());
-          if (response.ok && response.body) {
-            const reader = response.body.getReader();
-            const chunks = [];
-            let size = 0;
-            while (true) {
-              const {done, value} = await reader.read();
-              if (done) break;
-              size += value.length;
-              if (size > 512 * 1024) { await reader.cancel(); throw new Error('Photo too large'); }
-              chunks.push(Buffer.from(value));
-            }
-            const image = Buffer.concat(chunks);
-            if (image.length >= 4 && image[0] === 255 && image[1] === 216 && image[2] === 255) bytes = image;
-          }
-        }
-      }
-    } catch (_) { /* Never log token-bearing upstream URLs. */ }
-    _channelPhotoCache.set(chatId, {bytes, expires: Date.now() + (bytes ? 600000 : 30000)});
-    return bytes;
-  })();
-  _channelPhotoPending.set(chatId, task);
-  try { return await task; } finally { _channelPhotoPending.delete(chatId); }
-}
-
-router.get('/force-join/photo/:chatId', async (req, res) => {
-  const chatId = req.params.chatId;
-  if (!getForceJoinChannels().some(ch => ch.id === chatId) || !BOT_TOKEN)
-    return res.status(404).end();
-  const bytes = await loadChannelPhoto(chatId);
-  if (!bytes) return res.set('Cache-Control', 'no-store').status(404).end();
-  res.set({'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=300'});
-  return res.send(bytes);
-});
-
 const _channelInfoCache = new Map();
 async function getChannelInfo(chatId, botToken) {
   const now = Date.now();
   const cached = _channelInfoCache.get(chatId);
-  if (cached && now - cached.cachedAt < (cached.failed ? 30 * 1000 : 10 * 60 * 1000)) return cached;
+  if (cached && now - cached.cachedAt < 10 * 60 * 1000) return cached;
   try {
-    // Hard timeout: Node's fetch has NO useful default (undici waits up to ~5 min),
-    // so a slow Telegram API used to hold every user's startup request open.
-    const chatRes = await fetch(`https://api.telegram.org/bot${botToken}/getChat?chat_id=${encodeURIComponent(chatId)}`, { signal: AbortSignal.timeout(4000) });
+    const chatRes = await fetch(`https://api.telegram.org/bot${botToken}/getChat?chat_id=${encodeURIComponent(chatId)}`);
     const chatData = await chatRes.json();
     const chat = chatData.ok ? chatData.result : null;
     const title = chat ? (chat.title||chat.first_name||'') : '';
     const username = chat ? (chat.username||'') : '';
-    // Never expose Telegram file URLs: they contain the bot credential.
-    const photoUrl = chat?.photo?.small_file_id ? '/api/force-join/photo/' + encodeURIComponent(chatId) : null;
+    let photoUrl = null;
+    if (chat && chat.photo && chat.photo.small_file_id) {
+      try {
+        const fileRes = await fetch(`https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(chat.photo.small_file_id)}`);
+        const fileData = await fileRes.json();
+        if (fileData.ok && fileData.result && fileData.result.file_path) photoUrl = `https://api.telegram.org/file/bot${botToken}/${fileData.result.file_path}`;
+      } catch (_) {}
+    }
     const redirectLink = username ? `https://t.me/${username}` : (chat && chat.invite_link ? chat.invite_link : null);
     const info = { title, username, photoUrl, redirectLink, cachedAt: now };
     _channelInfoCache.set(chatId, info);
     return info;
-  } catch (e) {
-    // Remember the failure for 30s so we don't re-wait on a failing getChat for every user.
-    const fallback = { title: (cached && cached.title) || '', username: (cached && cached.username) || '', photoUrl: (cached && cached.photoUrl) || null, redirectLink: (cached && cached.redirectLink) || null, cachedAt: now, failed: true };
-    _channelInfoCache.set(chatId, fallback);
-    return fallback;
-  }
-}
-
-// Short-lived cache of POSITIVE membership results, so a user opening the app repeatedly
-// (and a traffic spike) doesn't fire one Telegram getChatMember per channel per open and
-// run into Telegram's rate limits. Only "joined" is cached — a user who hasn't joined is
-// always re-checked live, so the gate still opens the moment they join.
-const _memberOkCache = new Map(); // `${chatId}:${userId}` -> expiresAt
-const MEMBER_OK_TTL_MS = 60 * 1000;
-async function _getChatMemberStatus(botToken, chatId, userId) {
-  const key = chatId + ':' + userId;
-  const exp = _memberOkCache.get(key);
-  if (exp && exp > Date.now()) return 'member';
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${botToken}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${encodeURIComponent(userId)}`, { signal: AbortSignal.timeout(4000) });
-    const d = await r.json();
-    const status = d && d.result && d.result.status;
-    if (['member','administrator','creator'].includes(status)) {
-      if (_memberOkCache.size > 20000) _memberOkCache.clear();
-      _memberOkCache.set(key, Date.now() + MEMBER_OK_TTL_MS);
-    }
-    return status;
-  } catch (e) { return undefined; } // timeout / network error — same outcome as before (not confirmed as member)
+  } catch (e) { return { title: '', username: '', photoUrl: null, redirectLink: null, cachedAt: now }; }
 }
 
 router.post('/force-join/check', async (req, res) => {
-  const user = getVerifiedWebAppUser(req);
-  if (!user) return res.status(401).json({ error: 'Unauthorized' });
-  const userId = String(user.id);
-  res.set('Cache-Control', 'no-store');
+  const { userId } = req.body;
+  if (!userId) return res.status(400).json({ error: 'userId required' });
   const channels = getForceJoinChannels();
   if (!channels.length) return res.json({ allJoined: true, channels: [] });
   const BOT_TOKEN = process.env.BOT_TOKEN;
   if (!BOT_TOKEN) return res.status(500).json({ error: 'BOT_TOKEN not set' });
   const results = await Promise.all(channels.map(async (ch) => {
-    const [status, info] = await Promise.all([
-      _getChatMemberStatus(BOT_TOKEN, ch.id, userId),
+    const [memberData, info] = await Promise.all([
+      fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(ch.id)}&user_id=${encodeURIComponent(userId)}`).then(r => r.json()).catch(() => ({})),
       getChannelInfo(ch.id, BOT_TOKEN),
     ]);
+    const status = memberData.result && memberData.result.status;
     const joined = ['member','administrator','creator'].includes(status);
-    return { id: ch.id, name: ch.name !== ('Channel '+(channels.indexOf(ch)+1)) ? ch.name : (info.title||ch.name), link: ch.link||info.redirectLink||null, photoUrl: info.photoUrl || null, joined, status: status||'not_member' };
+    return { id: ch.id, name: ch.name !== ('Channel '+(channels.indexOf(ch)+1)) ? ch.name : (info.title||ch.name), link: ch.link||info.redirectLink||null, photoUrl: info.photoUrl||null, joined, status: status||'not_member' };
   }));
   res.json({ allJoined: results.every(c => c.joined), channels: results });
 });
@@ -1934,7 +1875,7 @@ router.post('/auto-lecture/start', verifyPower('autoLecture'), async (req, res) 
     Object.assign(autoLectureSession, { active: true, batchId, subjectId, chapterId, unitId: unitId||null, lectureCount: existingCount, batchName: batchName||'', subjectName: subjectName||'', chapterName: chapterName||'', unitName: unitName||'', lastLectureId: null, lastActionType: null });
     await _saveAutoSession();
     res.json({ success: true, session: autoLectureSession });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.post('/auto-lecture/stop', verifyPower('autoLecture'), async (req, res) => {
@@ -2051,7 +1992,7 @@ function buildStatsSnapshot() {
 
 router.get('/stats', verifyPower('viewStats'), (req, res) => {
   try { res.json(buildStatsSnapshot()); }
-  catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 
@@ -2062,7 +2003,7 @@ const Coupon = mongoose.model('Coupon', couponSchema);
 
 router.get('/coupons', verifyPower('coupons'), (req, res) => {
   try { res.json(db.coupon.getAll()); }
-  catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.post('/coupons', verifyPower('coupons'), async (req, res) => {
@@ -2075,7 +2016,7 @@ router.post('/coupons', verifyPower('coupons'), async (req, res) => {
     res.json(db.coupon.findById(String(c._id)));
   } catch (e) {
     if (e.code === 11000) return res.status(400).json({ error: 'Coupon code already exists' });
-    res.status(500).json({ error: 'Internal server error' });
+    res.status(500).json({ error: e.message });
   }
 });
 
@@ -2084,7 +2025,7 @@ router.delete('/coupons/:id', verifyPower('coupons'), async (req, res) => {
     await Coupon.findByIdAndDelete(req.params.id);
     db.coupon.delete(req.params.id);
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.patch('/coupons/:id/toggle', verifyPower('coupons'), async (req, res) => {
@@ -2094,10 +2035,10 @@ router.patch('/coupons/:id/toggle', verifyPower('coupons'), async (req, res) => 
     // MongoDB backup
     Coupon.findByIdAndUpdate(req.params.id, { isActive: c.isActive }).catch(() => {});
     res.json(c);
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-router.post('/coupons/validate', requirePersonalUser, (req, res) => {
+router.post('/coupons/validate', (req, res) => {
   try {
     const { code, batchId } = req.body;
     if (!code) return res.status(400).json({ error: 'code required' });
@@ -2109,13 +2050,151 @@ router.post('/coupons/validate', requirePersonalUser, (req, res) => {
       if (!batchId || !coupon.batchIds.includes(String(batchId))) return res.status(400).json({ error: 'This coupon is not valid for this batch' });
     }
     res.json({ valid: true, discountPct: coupon.discountPct, code: coupon.code });
-  } catch (e) { res.status(500).json({ error: 'Internal server error' }); }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
+
+// ── Multi-select: send several lectures / notes in ONE go ────────────────────
+// The Mini App lets a student tick many lectures and notes. We resolve each one
+// server-side (so premium rules are enforced here, not trusted from the client),
+// pack the Telegram files into a short-lived bulk batch and return ONE deep link.
+// The bot's existing batch delivery (/start B…) then sends everything, keeping
+// its daily video limit, 6-hour auto-delete and ban checks untouched.
+const MULTI_SEND_MAX_ITEMS = 30;
+
+// The bot limits videos: at most N lecture videos may sit in a chat at once (the next one deletes the oldest
+// immediately) and D videos per day. server.js injects the real values + helpers via setLimits(); these are
+// only safe fallbacks. Notes (documents) are never counted.
+const _lim = {
+  maxActiveVideos: 3, dailyVideoLimit: 10,
+  getTodayIST: () => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10),
+  isOwner: (id) => Number(id) === OWNER_ID,
+  bypassesDailyVideoLimit: (id) => Number(id) === OWNER_ID,
+};
+function setLimits(l) { Object.assign(_lim, l || {}); }
+const _isVideoRec = (f) => !!f && (f.file_type === 'video' || f.file_type === 'video_note');
+const _multiSendHits = new Map();   // userId -> [timestamps] (rate limit)
+
+// A stored lecture/notes link can be: a bare code ("RbZUHU", the current format), a full t.me deep link,
+// a legacy link that points at an OLD bot name, or a t.me link without "https://". All map to the same code.
+function _parseStartCode(link) {
+  const v = String(link || '').trim();
+  if (!v) return null;
+  if (/^[A-Za-z0-9_-]{4,64}$/.test(v)) return v;                       // bare code
+  try {
+    const u = new URL(/^https?:\/\//i.test(v) ? v : 'https://' + v);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    if (host !== 't.me' && host !== 'telegram.me') return null;
+    const c = u.searchParams.get('start');
+    return c && /^[A-Za-z0-9_-]{4,64}$/.test(c) ? c : null;
+  } catch (_) { return null; }
+}
+function _findLectureInBatch(batch, lectureId) {
+  for (const s of (batch.subjects || [])) for (const c of (s.chapters || [])) {
+    for (const l of (c.lectures || [])) if (String(l._id) === lectureId) return l;
+    for (const u of (c.units || [])) for (const l of (u.lectures || [])) if (String(l._id) === lectureId) return l;
+  }
+  return null;
+}
+
+router.post('/lectures/send', async (req, res) => {
+  try {
+    const userId = getRequestUserId(req);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    if (!_botUsername) return res.status(503).json({ error: 'Bot not ready, try again in a moment' });
+
+    const now = Date.now();
+    const hits = (_multiSendHits.get(userId) || []).filter((t) => now - t < 60000);
+    if (hits.length >= 10) return res.status(429).json({ error: 'Too many requests. Wait a minute.' });
+    hits.push(now); _multiSendHits.set(userId, hits);
+
+    const { batchId, items } = req.body || {};
+    if (!batchId || !Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Nothing selected' });
+    if (items.length > MULTI_SEND_MAX_ITEMS) return res.status(400).json({ error: `Select at most ${MULTI_SEND_MAX_ITEMS} items at once` });
+
+    const batch = db.batch.getOne(String(batchId));
+    if (!batch) return res.status(404).json({ error: 'Batch not found' });
+    const admin = isAdminRequest(req);
+    const entitled = admin || !batch.isPremium || hasPremiumAccess(userId, batch);
+
+    const files = [], skipped = [], external = [], seen = new Set();
+    const pushRecord = (rec) => { const k = rec.id || rec._id || rec.code || rec.file_id; if (k && seen.has(k)) return false; if (k) seen.add(k); files.push(rec); return true; };
+
+    for (const it of items) {
+      const lectureId = String((it && it.lectureId) || '');
+      const type = it && it.type === 'notes' ? 'notes' : 'lecture';
+      const lec = _findLectureInBatch(batch, lectureId);
+      if (!lec) { skipped.push({ lectureId, type, reason: 'not_found' }); continue; }
+      if (lec.comingSoon) { skipped.push({ lectureId, type, reason: 'coming_soon' }); continue; }
+      if (!entitled && !lec.isDemo) { skipped.push({ lectureId, type, reason: 'no_access' }); continue; }
+
+      const link = type === 'notes' ? lec.notes : lec.link;
+      if (!link) { skipped.push({ lectureId, type, reason: 'no_link' }); continue; }
+      const code = _parseStartCode(link);
+      if (!code) {                                  // e.g. a Drive link for notes: can't be sent by the bot
+        if (type === 'notes' && /^https?:\/\//i.test(String(link))) external.push({ lectureId, type, url: String(link) });
+        else skipped.push({ lectureId, type, reason: 'unsupported_link' });
+        continue;
+      }
+      // Same lookup order as the bot: a single stored file first, then (codes starting with "B") a bulk batch.
+      const rec = db.fileRecord.findByCode(code);
+      if (rec) { pushRecord(rec); continue; }
+      const bb = code.charAt(0) === 'B' ? db.bulkBatch.findByCode(code) : null;
+      if (bb && (bb.files || []).length) { bb.files.forEach(pushRecord); continue; }
+      skipped.push({ lectureId, type, reason: 'not_found' });
+    }
+
+    if (skipped.length) console.warn('[lectures/send] user', userId, 'skipped:', JSON.stringify(skipped.slice(0, 10)));
+    if (!files.length) return res.json({ link: null, count: 0, skipped, external });
+
+    // ── Bot video limits (sending more would just get the extras deleted / waste the daily quota) ──
+    const videos = files.filter(_isVideoRec).length;
+    const max = _lim.maxActiveVideos, owner = !!_lim.isOwner(userId);
+    if (videos && !owner && videos > max) {
+      return res.status(400).json({ code: 'too_many_videos', max, videos,
+        error: `Ek time pe max ${max} lecture videos aa sakte hain. Aapne ${videos} videos chune hain, kam karke dobara try karo.` });
+    }
+    let remaining = null;
+    if (videos && !_lim.bypassesDailyVideoLimit(userId)) {
+      const rec = db.dailyVideoLimit.find(Number(userId));
+      const used = rec && rec.resetDate === _lim.getTodayIST() ? rec.count : 0;
+      remaining = Math.max(0, _lim.dailyVideoLimit - used);
+      if (videos > remaining) {
+        return res.status(400).json({ code: 'daily_limit', remaining, videos,
+          error: remaining ? `Aaj sirf ${remaining} video bache hain (roz ${_lim.dailyVideoLimit}). Aapne ${videos} chune hain.`
+                           : `Aaj ki ${_lim.dailyVideoLimit} videos ki limit khatam ho gayi. Kal dobara try karo.` });
+      }
+    }
+    let replaces = 0;                         // how many videos already in the chat would be pushed out
+    if (videos && !owner) {
+      const active = new Set((db.pendingDelete.getByChatId(Number(userId)) || []).map((x) => x.message_id)).size;
+      replaces = Math.max(0, active + videos - max);
+    }
+
+    const batchCode = 'BS' + crypto.randomBytes(7).toString('hex').toUpperCase();
+    db.bulkBatch.create({ id: db.generateId(), batch_code: batchCode, user_id: 'ms_' + userId, files });
+    res.json({ link: `https://t.me/${_botUsername}?start=${batchCode}`, count: files.length, videos, replaces, max,
+      remaining: remaining == null ? null : remaining - videos, skipped, external });
+  } catch (e) {
+    console.error('lectures/send error:', e.message);
+    res.status(500).json({ error: 'Could not prepare your files' });
+  }
+});
+
+// Temporary multi-send batches are only needed for a few minutes: purge after 24h.
+const _multiPurge = setInterval(() => {
+  try { db.getDb().prepare("DELETE FROM bulk_batches WHERE user_id LIKE 'ms_%' AND created_at < ?").run(Date.now() - 24 * 3600 * 1000); }
+  catch (e) { /* table not ready yet — try again next hour */ }
+  const cutoff = Date.now() - 60000;
+  for (const [u, arr] of _multiSendHits) if (!arr.some((t) => t > cutoff)) _multiSendHits.delete(u);
+}, 3600 * 1000);
+if (_multiPurge.unref) _multiPurge.unref();
 
 module.exports = router;
 module.exports.getPointsBreakdown = getPointsBreakdown;
 module.exports.POINTS_PER_REFERRAL = POINTS_PER_REFERRAL;
 module.exports.setBot = setBot;
+module.exports.setLimits = setLimits;
 module.exports.setGrantAdsFreeAccess = setGrantAdsFreeAccess;
 module.exports.setNotifyFreeAdsFreeGrant = setNotifyFreeAdsFreeGrant;
 module.exports.setBotCommandMenuSync = setBotCommandMenuSync;

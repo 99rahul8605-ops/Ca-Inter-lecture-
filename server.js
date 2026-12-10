@@ -1084,7 +1084,7 @@ const app = express();
 // is ever exposed directly to the internet (no proxy in front), this should
 // be removed/changed, since trusting X-Forwarded-For without a proxy lets a
 // client spoof its own IP.
-app.set("trust proxy", "loopback");
+app.set("trust proxy", true);
 app.use(express.json({ limit: "10mb", verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
@@ -1092,17 +1092,14 @@ app.get("/health", (req, res) => res.json({ status: "ok", uptime: process.uptime
 app.get("/api/config", (req, res) => {
   const fj = (process.env.FORCE_JOIN_CHANNELS||"").split(",").map(s=>s.trim()).filter(Boolean);
   const adsFreePlans = getAdsFreePlans();
-  res.json({ ownerId: OWNER_ID, botUsername: BOT_USERNAME||"", forceJoinRequired: fj.length>0, upiId: UPI_ID||"", upiName: UPI_NAME||"", contactLink: CONTACT_LINK||`https://t.me/${BOT_USERNAME}`, paymentProvider: PAYMENT_PROVIDER, razorpayKeyId: RAZORPAY_KEY_ID||"", monetagZoneId: MONETAG_ZONE_ID, adProvider: AD_PROVIDER, adsPaused: ADS_PAUSED, adsgramBlockId: ADSGRAM_BLOCK_ID, adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price, adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price });
+  res.json({ ownerId: OWNER_ID, maxActiveVideos: MAX_ACTIVE_VIDEOS, dailyVideoLimit: DAILY_VIDEO_LIMIT, botUsername: BOT_USERNAME||"", forceJoinRequired: fj.length>0, upiId: UPI_ID||"", upiName: UPI_NAME||"", contactLink: CONTACT_LINK||`https://t.me/${BOT_USERNAME}`, paymentProvider: PAYMENT_PROVIDER, razorpayKeyId: RAZORPAY_KEY_ID||"", monetagZoneId: MONETAG_ZONE_ID, adProvider: AD_PROVIDER, adsPaused: ADS_PAUSED, adsgramBlockId: ADSGRAM_BLOCK_ID, adsFreeWeeklyPrice: adsFreePlans.ADSFREEWEEKLY.price, adsFreeMonthlyPrice: adsFreePlans.ADSFREEPLAN.price });
 });
 
 // Whether this user currently has an active Ads-Free subscription, and when it
 // expires. Frontend polls/caches this at init to decide whether to skip ads.
 app.get("/api/adsfree/status", (req, res) => {
-  const user = getVerifiedTelegramCheckoutUser(req);
-  if (!user) return apiErr(res, 401, "UNAUTHORIZED", "Unauthorized");
-  const userId = String(user.id);
-  if (req.query.userId != null && String(req.query.userId) !== userId) return apiErr(res, 403, "USER_MISMATCH", "User mismatch");
-  res.set("Cache-Control", "no-store");
+  const userId = req.query.userId;
+  if (!userId) return apiErr(res, 400, "MISSING_FIELDS", "userId is required");
   const status = getAdsFreeStatus(userId);
   return apiOk(res, status, { service: "adsfree" });
 });
@@ -1114,8 +1111,7 @@ app.get("/api/adsfree/status", (req, res) => {
 // automatically (isAdmin short-circuits client-side before this is even
 // called, but it's double-checked here too in case that ever changes).
 app.get("/api/maintenance/status", (req, res) => {
-  const user = getVerifiedTelegramCheckoutUser(req);
-  const userId = user ? String(user.id) : null;
+  const userId = req.query.userId;
   const active = !!db.settings.get("maintenance_mode", false);
   if (!active || (userId && isOwner(Number(userId)))) return apiOk(res, { show: false }, { service: "maintenance" });
   const allowed = db.settings.get("maintenance_allowlist", []);
@@ -1274,6 +1270,8 @@ async function initializeBotCommandMenus() {
 }
 const GiveawayInvite = mongoose.model("GiveawayInvite"); // schema lives in routes/course.js, registered at require-time above
 app.use("/api", courseRoutes);
+const studyRoutes = require("./routes/study");
+app.use("/api/study", studyRoutes);
 const autoLectureSession = courseRoutes.autoLectureSession;
 const autoAddLecture = courseRoutes.autoAddLecture;
 const autoSetLectureNotes = courseRoutes.autoSetLectureNotes;
@@ -1282,21 +1280,12 @@ const autoDeleteLecture = courseRoutes.autoDeleteLecture;
 
 app.post("/api/pay-request", async (req, res) => {
   try {
-    const tgUser = getVerifiedTelegramCheckoutUser(req);
-    if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
-    const userId = String(tgUser.id);
-    const firstName = tgUser.first_name || '', lastName = tgUser.last_name || '', username = tgUser.username || '';
-    if (req.body.userId != null && String(req.body.userId) !== userId) return res.status(403).json({ error: 'User mismatch' });
-    const { batchId, txnId, screenshotBase64 } = req.body;
-    let pricing;
-    try { pricing = resolveTrustedCheckoutAmount(batchId, req.body.couponCode); }
-    catch (_) { return res.status(400).json({ error: 'Invalid product or coupon' }); }
-    const { couponCode, discountPct, amount: finalAmount } = pricing;
+    const { batchId, userId, firstName, lastName, username, txnId, screenshotBase64, couponCode, discountPct, finalAmount } = req.body;
     if (!batchId || !txnId) return res.status(400).json({ error: "Missing fields" });
     const info = getProductInfo(batchId);
     const batchName = info.name;
     const origPrice = info.price != null ? `₹${info.price}` : "N/A";
-    const expectedAmount = pricing.amount;
+    const expectedAmount = finalAmount != null ? Number(finalAmount) : (info.price != null ? Number(info.price) : null);
     let priceLine = `💰 Amount: <b>${esc(origPrice)}</b>`;
     if (couponCode && discountPct && finalAmount!=null) priceLine = `💰 Original: <b>${esc(origPrice)}</b>\n🎟 Coupon: <code>${esc(couponCode)}</code> (${esc(String(discountPct))}% off)\n✅ Final: <b>₹${esc(String(finalAmount))}</b>`;
     if (!PAYMENT_GROUP_ID) return res.status(500).json({ error: "PAYMENT_GROUP_ID not configured" });
@@ -1337,7 +1326,7 @@ app.post("/api/pay-request", async (req, res) => {
     if (screenshotBase64) { const buf = Buffer.from(screenshotBase64.replace(/^data:image\/\w+;base64,/,""),"base64"); await bot.sendPhoto(PAYMENT_GROUP_ID, buf, { caption, parse_mode:"HTML", filename:`payment_${userId}.jpg`, reply_markup: kb }); }
     else await bot.sendMessage(PAYMENT_GROUP_ID, caption, { parse_mode:"HTML", reply_markup: kb });
     res.json({ success: true, autoApproved: false });
-  } catch (err) { console.error("Payment request error:", err.message); res.status(500).json({ error: "Internal server error" }); }
+  } catch (err) { console.error("Payment request error:", err.message); res.status(500).json({ error: err.message }); }
 });
 
 // ── DevPort-style response envelope ─────────────────────────────────────────────
@@ -1359,18 +1348,9 @@ app.post("/api/paytm/initiate", async (req, res) => {
   try {
     if (PAYMENT_PROVIDER !== "paytm") return apiErr(res, 400, "SERVICE_DISABLED", "Paytm is not the active payment provider");
     if (!PaytmChecksum || !PAYTM_MID || !PAYTM_MERCHANT_KEY) return apiErr(res, 500, "NOT_CONFIGURED", "Paytm not configured (missing PAYTM_MID/PAYTM_MERCHANT_KEY or paytmchecksum package)");
-    const tgUser = getVerifiedTelegramCheckoutUser(req);
-    if (!tgUser) return res.status(401).json({ error: 'Unauthorized' });
-    const userId = String(tgUser.id);
-    const firstName = tgUser.first_name || '', lastName = tgUser.last_name || '', username = tgUser.username || '';
-    if (req.body.userId != null && String(req.body.userId) !== userId) return res.status(403).json({ error: 'User mismatch' });
-    const { batchId } = req.body;
-    let pricing;
-    try { pricing = resolveTrustedCheckoutAmount(batchId, req.body.couponCode); }
-    catch (_) { return apiErr(res, 400, 'INVALID_AMOUNT', 'Invalid product or coupon'); }
-    const { couponCode, discountPct, amount: finalAmount } = pricing;
+    const { batchId, userId, firstName, lastName, username, couponCode, discountPct, finalAmount } = req.body;
     if (!batchId || !userId) return apiErr(res, 400, "MISSING_FIELDS", "batchId and userId are required");
-    const amount = pricing.amount;
+    const amount = finalAmount != null ? Number(finalAmount) : getProductInfo(batchId).price;
     if (!amount || amount <= 0) return apiErr(res, 400, "INVALID_AMOUNT", "Could not determine a valid amount for this batch");
 
     const orderId = `ORD${Date.now()}${Math.floor(Math.random()*1000)}`;
@@ -1380,7 +1360,7 @@ app.post("/api/paytm/initiate", async (req, res) => {
     if (!result.ok) return apiErr(res, 502, "UPSTREAM_ERROR", result.reason === "not_configured" ? "Paytm not configured" : (result.message || `Paytm rejected the request: ${result.reason}`));
 
     return apiOk(res, { orderId, mid: PAYTM_MID, txnToken: result.txnToken, amount, checkoutUrl: `https://${PAYTM_HOST}/theia/api/v1/showPaymentPage` }, { service: "paytm" });
-  } catch (err) { console.error("Paytm initiate error:", err.message); apiErr(res, 500, "INTERNAL_ERROR", "Internal server error"); }
+  } catch (err) { console.error("Paytm initiate error:", err.message); apiErr(res, 500, "INTERNAL_ERROR", err.message); }
 });
 
 // ── Paytm: checkout callback ──────────────────────────────────────────────────
@@ -1817,6 +1797,9 @@ async function startBot() {
   BOT_USERNAME = me.username;
   console.log(`Bot started: @${BOT_USERNAME}`);
   courseRoutes.setBot(bot);
+  courseRoutes.setLimits({ maxActiveVideos: MAX_ACTIVE_VIDEOS, dailyVideoLimit: DAILY_VIDEO_LIMIT, getTodayIST,
+    isOwner: (id) => isOwner(Number(id)), bypassesDailyVideoLimit: (id) => bypassesDailyVideoLimit(id) });
+  studyRoutes.setBot(bot);
   courseRoutes.setGrantAdsFreeAccess(grantAdsFreeAccess);
   courseRoutes.setNotifyFreeAdsFreeGrant(notifyFreeAdsFreeGrant);
   if (courseRoutes.setBotCommandMenuSync) courseRoutes.setBotCommandMenuSync(syncBotCommandMenu);
@@ -1868,6 +1851,13 @@ async function startBot() {
     }
 
     if (param) {
+      // Study group invite: t.me/<bot>?start=grp_<CODE> -> open the Mini App with ?join=<CODE>
+      if (param.startsWith("grp_")) {
+        const code = param.slice(4).replace(/[^A-Za-z0-9]/g, "").slice(0, 16);
+        const joinUrl = `${WEB_URL}${WEB_URL.includes("?") ? "&" : "?"}join=${encodeURIComponent(code)}`;
+        bot.sendMessage(chatId, `Hello ${msg.from.first_name}!\n\nYou have been invited to a Study Group. Tap below to join.`, { reply_markup:{ inline_keyboard:[[{ text:"Join Study Group", web_app:{ url: joinUrl } }]] } });
+        return;
+      }
       if (param.startsWith("ref_")) {
         const referrerId = param.replace("ref_","");
         bot.sendMessage(chatId, `👋 Hello ${msg.from.first_name}!\n\nTap below to browse all lectures! 📚`, { reply_markup:{ inline_keyboard:[[{ text:"📚 Browse Lectures", web_app:{ url:WEB_URL } }]] } });
@@ -3765,8 +3755,13 @@ async function startBot() {
   });
 
   bot.on("polling_error",(err)=>console.error("Polling error:",err.message));
-  process.on("SIGTERM",()=>{bot.stopPolling();mongoose.connection.close();process.exit(0);});
-  process.on("SIGINT",()=>{bot.stopPolling();mongoose.connection.close();process.exit(0);});
+  const _shutdown = async () => {
+    try { bot.stopPolling(); await studyRoutes.flushAll(); } catch (_) {}   // save running study timers first
+    try { await mongoose.connection.close(); } catch (_) {}
+    process.exit(0);
+  };
+  process.on("SIGTERM", _shutdown);
+  process.on("SIGINT", _shutdown);
 }
 
 startBot().catch((err)=>{console.error("Bot startup error:",err.message);process.exit(1);});

@@ -5,32 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>EduBot</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<script>
-// Debug recorder: remembers every fetch (path only, no query string) and every error from
-// page start, so a user stuck on the splash can copy a report for support. Passive — it
-// returns the original promises untouched and never changes app behaviour.
-window._dbg = { net: [], errs: [], t0: Date.now() };
-(function () {
-  var D = window._dbg;
-  function addErr(m) { m = String(m).slice(0, 220); if (D.errs.length >= 25) D.errs.shift(); D.errs.push(Math.round((Date.now() - D.t0) / 1000) + 's ' + m); }
-  D.addErr = addErr;
-  var of = window.fetch;
-  if (of) window.fetch = function (u) {
-    var path = '';
-    try { path = (typeof u === 'string' ? u : (u && u.url) || '').replace(/^https?:\/\/[^\/]+/, '').split('?')[0]; } catch (e) {}
-    var rec = { u: path, t: Date.now(), s: 'pending' };
-    D.net.push(rec); if (D.net.length > 60) D.net.shift();
-    var p = of.apply(this, arguments);
-    p.then(function (r) { rec.s = r.status; rec.ms = Date.now() - rec.t; },
-           function (e) { rec.s = 'ERR ' + ((e && e.name) || ''); rec.ms = Date.now() - rec.t; });
-    return p;
-  };
-  window.addEventListener('error', function (e) { addErr('JS error: ' + e.message + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno); });
-  window.addEventListener('unhandledrejection', function (e) { addErr('Unhandled: ' + ((e.reason && (e.reason.message || e.reason)) || '')); });
-  var ce = console.error;
-  console.error = function () { try { addErr(Array.prototype.slice.call(arguments).map(function (a) { return (a && a.message) || a; }).join(' ')); } catch (e) {} return ce.apply(console, arguments); };
-})();
-</script>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <!-- The selected ad SDK (AdsGram or Monetag) loads dynamically after /api/config. -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.44.0/tabler-icons.min.css">
@@ -404,8 +378,6 @@ body.ready{transition:none}
   padding:24px;text-align:center;
 }
 #forceJoinGate.hidden{display:none}
-#notTelegramGate{position:fixed;inset:0;background:var(--bg);z-index:999999;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
-#notTelegramGate.hidden{display:none}
 .fj-logo{width:72px;height:72px;background:linear-gradient(135deg,#4f8ef7,#7c5cbf);border-radius:18px;display:flex;align-items:center;justify-content:center;font-size:34px;margin:0 auto 20px;box-shadow:0 8px 24px rgba(79,142,247,0.35)}
 .fj-title{font-size:20px;font-weight:700;margin-bottom:8px}
 .fj-sub{font-size:13px;color:var(--text2);line-height:1.6;margin-bottom:24px;max-width:320px}
@@ -467,6 +439,13 @@ body.ready{transition:none}
 .vs-bar{width:148px;height:2px;background:var(--surface2);border-radius:2px;overflow:hidden}
 .vs-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:2px;transition:width 0.4s ease}
 </style>
+<link rel="stylesheet" href="/lecture-picker.css">
+<link rel="stylesheet" href="/study.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,800&family=DM+Sans:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="/theme-focus.css">
+<link rel="stylesheet" href="/home-ui.css">
 </head>
 <body>
 
@@ -497,16 +476,6 @@ body.ready{transition:none}
       📩 Contact Support
     </button>
   </div>
-</div>
-
-<!-- NOT-TELEGRAM GATE (shown instead of the app if opened outside the Telegram Mini App) -->
-<div id="notTelegramGate" class="hidden">
-  <div class="fj-logo">📱</div>
-  <div class="fj-title">Open in Telegram</div>
-  <div class="fj-sub">Yeh app sirf Telegram ke andar Mini App ke roop me kaam karta hai. Seedha browser me nahi khulega — neeche button se bot kholo.</div>
-  <button class="fj-verify-btn" id="ntOpenBtn" onclick="_openInTelegram()">
-    <i class="ti ti-brand-telegram"></i> Open in Telegram
-  </button>
 </div>
 
 <!-- FORCE JOIN GATE (shown before app if user hasn't joined required channels) -->
@@ -573,73 +542,64 @@ body.ready{transition:none}
 
 <!-- PAGE: Home (Batches) -->
 <div class="page active" id="page-home">
-  <div class="topbar">
-    <div style="display:flex;align-items:center;gap:10px;flex:1">
-      <div style="width:34px;height:34px;background:linear-gradient(135deg,#4f8ef7,#7c5cbf);border-radius:9px;display:flex;align-items:center;justify-content:center;font-size:17px">📚</div>
-      <div><div style="font-size:15px;font-weight:700">EduBot</div><div style="font-size:10px;color:var(--text2)">Select Batch</div></div>
+  <div class="page-body" id="homeBody">
+
+    <!-- header: profile · greeting · streak · bell -->
+    <div class="hm-head">
+      <button class="hm-avatar" aria-label="Profile" onclick="switchNavTab('profile')"><i class="ti ti-user"></i></button>
+      <div class="hm-hello">Namaste</div>
       <span id="adsFreeBadge" style="display:none;font-size:9px;font-weight:700;color:#fff;padding:3px 8px;border-radius:20px;cursor:pointer;white-space:nowrap;align-items:center;gap:3px" onclick="openAdsFreePromo()">✨ Ads-Free</span>
+      <div class="hm-streak" id="hmStreak"><svg width="18" height="18" viewBox="0 0 24 24" fill="#FF7A45" aria-hidden="true"><path d="M12 2c1 3.5 5 5.5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-6 1-9z"/></svg><span id="hmStreakTxt">Streak</span></div>
+      <button class="bell-btn hm-bell" id="bellBtn" aria-label="Announcements" onclick="openAnnouncements()"><i class="ti ti-bell"></i><span class="bell-badge" id="bellBadge"></span></button>
     </div>
-    <button class="admin-btn" id="adminBtn" onclick="openAdmin()"><i class="ti ti-settings" style="font-size:13px"></i> Admin</button>
-    <button class="bell-btn" id="bellBtn" onclick="openAnnouncements()"><i class="ti ti-bell"></i><span class="bell-badge" id="bellBadge"></span></button>
-    <div class="theme-toggle">
-      <label class="toggle-switch" title="Toggle light/dark mode">
-        <input type="checkbox" id="themeToggle" onchange="toggleTheme(this.checked)">
-        <span class="toggle-slider"></span>
-      </label>
-    </div>
-  </div>
-  <div class="search-wrap">
-    <div class="search-inner">
-      <i class="ti ti-search search-icon"></i>
-      <input class="search-input" id="searchInput" placeholder="Search batches..." oninput="handleSearch(this.value)">
-    </div>
-  </div>
-  <!-- Home Access Timer Bar -->
-  <div id="homeTimerBar" style="display:none;background:linear-gradient(90deg,#0f2a1a,#0a1f2e);border-bottom:1px solid var(--border);padding:8px 16px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:10px">
-    <div style="display:flex;align-items:center;gap:8px">
-      <i class="ti ti-shield-check" style="color:var(--green);font-size:16px;flex-shrink:0"></i>
-      <div>
-        <div style="font-size:11px;color:var(--green);font-weight:600">Access Active</div>
-        <div style="font-size:10px;color:var(--text2)">Expires in <span id="homeCountdown" style="color:var(--text);font-weight:600">--:--:--</span></div>
-      </div>
-    </div>
-    <div id="homeTimerBar-progress" style="flex:1;max-width:100px;height:4px;background:var(--surface3);border-radius:2px;overflow:hidden">
-      <div id="homeTimerBarFill" style="height:100%;background:linear-gradient(90deg,var(--green),var(--accent));border-radius:2px;transition:width 1s linear;width:100%"></div>
-    </div>
-  </div>
-  <div class="page-body">
+
+    <h1 class="hm-title">Aaj kya padhna<br>hai, CA Inter?</h1>
+
+    <!-- daily motivation: picked automatically from the built-in list (quotes.js), nothing to maintain -->
+    <div class="hm-quote" id="hmQuote" aria-live="polite"></div>
+
+    <!-- hero: today's goal -->
+    <div id="homeStudyCard" class="hm-goal" style="display:none" role="button" tabindex="0" onclick="switchNavTab('study')"></div>
+
     <div id="accessBanner"></div>
     <div id="lockedMsg" style="display:none;text-align:center;padding:40px 20px;color:var(--text2)">
       <i class="ti ti-lock" style="font-size:40px;color:var(--text3);display:block;margin-bottom:12px"></i>
       <div style="font-size:15px;font-weight:600;margin-bottom:6px">Access Required</div>
       <div style="font-size:13px">Watch an ad to get 8h free access (up to 3 times/day).</div>
     </div>
+
     <div id="batchSection">
-      <!-- Tabs -->
-      <div class="batch-tabs">
-        <button class="batch-tab active-free" id="tabFreeBtn" onclick="switchBatchTab('free')">
-          <i class="ti ti-school"></i> Free
-        </button>
-        <button class="batch-tab" id="tabPremiumBtn" onclick="switchBatchTab('premium')">
-          <i class="ti ti-crown"></i> Premium
-        </button>
-        <button class="batch-tab" id="tabFavoriteBtn" onclick="switchBatchTab('favorite')">
-          <i class="ti ti-heart"></i> Favorites
-        </button>
+      <!-- chips: search + All / Free / Premium / Saved -->
+      <div class="hm-chips" id="hmChips">
+        <button class="hm-ci" id="hmSearchBtn" aria-label="Search batches" aria-expanded="false" onclick="HomeUI.toggleSearch()"><i class="ti ti-search"></i></button>
+        <button class="hm-chip on" data-f="all" onclick="HomeUI.setFilter('all')">All</button>
+        <button class="hm-chip" data-f="free" onclick="HomeUI.setFilter('free')">Free</button>
+        <button class="hm-chip" data-f="premium" id="hmChipPremium" onclick="HomeUI.setFilter('premium')">Premium</button>
+        <button class="hm-chip" data-f="favorite" onclick="HomeUI.setFilter('favorite')">Saved</button>
       </div>
-      <!-- Free Batches -->
-      <div id="freeBatchSection">
-        <div class="batch-grid" id="freeBatchGrid"><div class="loading" style="grid-column:1/-1"><i class="ti ti-loader-2"></i>Loading...</div></div>
+      <div class="hm-search" id="hmSearch" hidden>
+        <input class="search-input" id="searchInput" placeholder="Search batches..." oninput="handleSearch(this.value)" autocomplete="off">
       </div>
-      <!-- Premium Batches -->
-      <div id="premiumBatchSection" style="display:none">
-        <div class="batch-grid" id="premiumBatchGrid"></div>
-      </div>
-      <!-- Favorite Batches -->
-      <div id="favoriteBatchSection" style="display:none">
-        <div class="batch-grid" id="favoriteBatchGrid"></div>
+
+      <!-- bento tiles are drawn here by home-ui.js -->
+      <div class="bt" id="batchBento"><div class="loading"><i class="ti ti-loader-2"></i>Loading...</div></div>
+
+      <!-- legacy containers: not shown, kept only so older code that references these ids never hits a null -->
+      <div class="hm-legacy" hidden>
+        <button id="tabFreeBtn"></button><button id="tabPremiumBtn"></button><button id="tabFavoriteBtn"></button>
+        <div id="freeBatchSection"><div class="batch-grid" id="freeBatchGrid"></div></div>
+        <div id="premiumBatchSection"><div class="batch-grid" id="premiumBatchGrid"></div></div>
+        <div id="favoriteBatchSection"><div class="batch-grid" id="favoriteBatchGrid"></div></div>
+        <div id="homeTimerBar"><span id="homeCountdown"></span><div id="homeTimerBar-progress"><div id="homeTimerBarFill"></div></div></div>
       </div>
     </div>
+
+    <!-- rewards strip: opens Spin & Earn, shows the live access timer -->
+    <button class="hm-strip" id="hmStrip" onclick="HomeUI.openRewards()">
+      <i class="ti ti-clock-hour-3 hm-strip-ic"></i>
+      <span class="hm-strip-t"><b>Spin &amp; earn free access</b><small id="hmStripSub">Watch an ad to unlock lectures</small></span>
+      <i class="ti ti-chevron-right"></i>
+    </button>
   </div>
 </div>
 
@@ -663,6 +623,7 @@ body.ready{transition:none}
     <div style="flex:1;min-width:0"><div class="topbar-title" id="chapPageTitle"></div><div class="topbar-sub" id="chapPageSub"></div></div>
   </div>
   <div class="page-body">
+    <div id="chapSummary"></div>
     <div class="sec-label">Chapters</div>
     <div class="list" id="chapterList"></div>
   </div>
@@ -712,6 +673,8 @@ body.ready{transition:none}
     <div class="modal-handle"></div>
     <button class="modal-close" onclick="closeAdmin()"><i class="ti ti-x"></i></button>
     <div class="modal-title"><i class="ti ti-settings"></i>Admin Panel</div>
+    <div id="adminDash"></div>
+    <div id="adminFormHead" class="ad-head"></div>
     <div class="tabs">
       <button class="tab-btn active" id="adminTabBatch" onclick="switchTab('batch')">+ Batch</button>
       <button class="tab-btn" id="adminTabSubject" onclick="switchTab('subject')">+ Subject</button>
@@ -942,19 +905,59 @@ body.ready{transition:none}
     <i class="ti ti-home"></i>
     Home
   </button>
-  <button class="nav-tab" id="navAccess" onclick="switchNavTab('access')">
-    <i class="ti ti-key" style="position:relative"></i>
+  <button class="nav-tab" id="navStudy" onclick="switchNavTab('study')">
+    <i class="ti ti-clock"></i>
+    Study
+  </button>
+  <button class="nav-tab" id="navRewards" onclick="switchNavTab('earn')">
+    <i class="ti ti-gift"></i>
     <span id="accessDot" class="access-dot locked" style="position:relative;display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--red);margin-left:4px;vertical-align:middle"></span>
-    Access
+    <span class="nav-label">Rewards</span>
   </button>
-  <button class="nav-tab" id="navRefer" onclick="switchNavTab('refer')">
-    <i class="ti ti-share"></i>
-    Refer
+  <button class="nav-tab" id="navProfile" onclick="switchNavTab('profile')">
+    <i class="ti ti-user"></i>
+    Profile
   </button>
-  <button class="nav-tab" id="navEarn" onclick="switchNavTab('earn')">
-    <i class="ti ti-disc"></i>
-    Earn
-  </button>
+  <!-- Legacy tabs: kept (hidden) because switchNavTab() toggles them by id. Rewards covers all three. -->
+  <button class="nav-tab" id="navAccess" onclick="switchNavTab('access')" hidden><i class="ti ti-key"></i>Access</button>
+  <button class="nav-tab" id="navRefer" onclick="switchNavTab('refer')" hidden><i class="ti ti-share"></i>Refer</button>
+  <button class="nav-tab" id="navEarn" onclick="switchNavTab('earn')" hidden><i class="ti ti-disc"></i>Earn</button>
+</div>
+
+<!-- Profile Page (settings: theme, admin, support) -->
+<div class="page" id="page-profile">
+  <div class="page-header">
+    <div class="page-title"><i class="ti ti-user-circle" style="color:var(--accent)"></i> Profile</div>
+  </div>
+  <div class="page-body">
+    <div class="pf-wrap">
+      <div class="pf-card">
+        <div class="pf-av" id="pfAv">?</div>
+        <div class="pf-info"><div class="pf-name" id="pfName">Student</div><div class="pf-sub" id="pfSub"></div></div>
+      </div>
+      <div class="pf-list">
+        <div class="pf-row" id="pfThemeRow"><i class="ti ti-moon"></i><span>Light mode</span><div class="theme-toggle">
+          <label class="toggle-switch" title="Toggle light/dark mode">
+            <input type="checkbox" id="themeToggle" onchange="toggleTheme(this.checked)">
+            <span class="toggle-slider"></span>
+          </label>
+        </div></div>
+        <div id="pfAdminSlot"><button class="admin-btn" id="adminBtn" onclick="openAdmin()"><i class="ti ti-settings" style="font-size:13px"></i> Admin</button></div>
+        <button class="pf-row pf-access-row" onclick="switchNavTab('access')"><i class="ti ti-key"></i><span>Access &amp; timer</span><i class="ti ti-chevron-right pf-arr"></i></button>
+        <button class="pf-row" onclick="openAnnouncements()"><i class="ti ti-bell"></i><span>Announcements</span><i class="ti ti-chevron-right pf-arr"></i></button>
+        <button class="pf-row" onclick="RewardsUI.contact()"><i class="ti ti-brand-telegram"></i><span>Contact support</span><i class="ti ti-chevron-right pf-arr"></i></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Study Page (timer, plan, groups, stats) -->
+<div class="page" id="page-study">
+  <div class="page-header">
+    <div class="page-title"><i class="ti ti-clock" style="color:var(--accent)"></i> Study</div>
+    <div class="st-streak" id="stStreak"></div>
+  </div>
+  <div class="page-body" id="stScroll"></div>
 </div>
 
 <!-- Refer Page -->
@@ -1056,12 +1059,13 @@ body.ready{transition:none}
 <!-- Earn Page -->
 <div class="page" id="page-earn">
   <div class="page-header">
-    <div class="page-title"><i class="ti ti-disc" style="color:var(--accent2)"></i> Spin & Earn</div>
+    <div class="rw-head"><div class="rw-sub">Free access banao</div><h1 class="rw-h1">Spin &amp; Earn</h1></div>
+    <div class="rw-timer" id="rwTimer"><i class="ti ti-clock"></i><span id="rwTimerTxt">No access</span></div>
   </div>
   <div class="page-body">
-    <div style="padding:16px">
+    <div class="rw-stack">
 
-      <div class="card" style="text-align:center;border:1px solid rgba(124,92,191,0.3)">
+      <div class="card sp-card" style="text-align:center">
         <div id="spinStatusBar" style="margin-bottom:14px">
           <span class="spin-status-pill">🎯 <b id="spinsLeftText">–</b> spins left</span>
           <span class="spin-status-pill">⭐ <b id="spinPointsText">–</b> points</span>
@@ -1086,7 +1090,18 @@ body.ready{transition:none}
         <div id="spinResultText" style="margin-top:12px;font-size:12px;color:var(--text2);min-height:18px"></div>
       </div>
 
-      <div class="card" style="margin-top:14px">
+      <button class="rw-ad" onclick="watchAd()">
+        <i class="ti ti-device-tv"></i>
+        <span><b>Watch an ad</b><small>Extra access time milega</small></span>
+      </button>
+
+      <div class="rw-ref">
+        <div class="rw-ref-t">Dost ko invite karo</div>
+        <div class="rw-ref-s">Har friend ke join hone par free access.</div>
+        <div class="rw-ref-row"><div class="rw-ref-code" id="rwRefCode">&nbsp;</div><button onclick="copyReferLink()">Copy</button></div>
+      </div>
+
+      <div class="card" style="margin-top:0">
         <div style="font-size:13px;font-weight:600;margin-bottom:10px;color:var(--text)">ℹ️ How It Works</div>
         <div style="display:flex;flex-direction:column;gap:8px">
           <div style="display:flex;align-items:center;gap:10px">
@@ -1119,57 +1134,6 @@ body.ready{transition:none}
 <div class="toast" id="toast"></div>
 
 <script>
-function securePersonalFetch(url, options) {
-  var opts = Object.assign({}, options || {});
-  var headers = new Headers(opts.headers || {});
-  var webApp = window.Telegram && window.Telegram.WebApp;
-  if (webApp && webApp.initData) headers.set('x-tg-init-data', webApp.initData);
-  opts.headers = headers;
-  // Timeout: a stalled request (bad network / VPN / blocked route) must never
-  // leave the app hanging on the "Verifying" splash forever.
-  if (!opts.signal && typeof AbortController === 'function') {
-    var _ac = new AbortController();
-    opts.signal = _ac.signal;
-    setTimeout(function () { try { _ac.abort(); } catch (e) {} }, 15000);
-  }
-  return fetch(url, opts).then(function (r) {
-    if (r.status === 401) _handleSessionExpired();
-    return r;
-  });
-}
-// Plain fetch with a timeout (for the calls that don't go through securePersonalFetch/apiFetch)
-function _fetchT(url, opts, ms) {
-  opts = Object.assign({}, opts || {});
-  if (typeof AbortController === 'function') {
-    var ac = new AbortController();
-    opts.signal = ac.signal;
-    setTimeout(function () { try { ac.abort(); } catch (e) {} }, ms || 12000);
-  }
-  return fetch(url, opts);
-}
-
-// ── Stale-session recovery ────────────────────────────────────────────────────
-// A 401 here always means getVerifiedWebAppUser() rejected the Telegram
-// initData — missing, tampered, or (the common real-world case) >24h old
-// because the Mini App was left open/suspended in the background a long time.
-// A page reload gets a fresh initData snapshot from Telegram and usually
-// fixes it silently. Only if that doesn't help (genuinely opened outside
-// Telegram, or a real BOT_TOKEN mismatch) do we stop looping and show the
-// user a plain Hinglish instruction instead of the raw "Unauthorized" text.
-var _sessionExpiredHandled = false;
-function _handleSessionExpired() {
-  if (_sessionExpiredHandled) return; // multiple parallel requests can all 401 at once — only react once
-  _sessionExpiredHandled = true;
-  var last = Number(sessionStorage.getItem('edubot_last_auth_reload') || 0);
-  if (Date.now() - last > 15000) {
-    sessionStorage.setItem('edubot_last_auth_reload', String(Date.now()));
-    toast('Session refresh ho rahi hai...', 'error');
-    setTimeout(function () { location.reload(); }, 1200);
-  } else {
-    toast('Unauthorized — bot ko Telegram se dobara open karo.', 'error');
-  }
-}
-
 var tg = window.Telegram && window.Telegram.WebApp;
 if (tg) {
   tg.ready();
@@ -1220,30 +1184,6 @@ if (tg) {
     var nav = document.querySelector('.bottom-nav');
     if (nav) nav.style.transform = 'translateZ(0)';
   });
-}
-
-// ── Outside-Telegram Gate ──────────────────────────────────────────────────────
-// telegram-web-app.js defines window.Telegram.WebApp even when the page is
-// opened directly in a plain browser tab — only a real initData string tells
-// us this is an actual Telegram Mini App session (Telegram always injects it
-// when the app is launched from a bot button / menu / deep link).
-var _isInsideTelegram = !!(tg && tg.initData);
-async function _openInTelegram() {
-  var botUsername = window._botUsername;
-  if (!botUsername) {
-    try {
-      var cfg = await (await fetch('/api/config')).json();
-      botUsername = cfg.botUsername || '';
-      if (botUsername) window._botUsername = botUsername;
-    } catch (e) {}
-  }
-  window.location.href = botUsername ? ('https://t.me/' + botUsername) : 'https://telegram.org/';
-}
-if (!_isInsideTelegram) {
-  var _ntGate = document.getElementById('notTelegramGate');
-  if (_ntGate) _ntGate.classList.remove('hidden');
-  // Warm the bot-username lookup so the button is instant on first tap.
-  fetch('/api/config').then(function(r){return r.json();}).then(function(cfg){ if (cfg.botUsername) window._botUsername = cfg.botUsername; }).catch(function(){});
 }
 
 var batches = [];
@@ -1358,9 +1298,9 @@ function openBatch(bid) {
     </div>`;
   var list = document.getElementById('subjectList');
   list.innerHTML = !b.subjects.length ? '<div class="empty"><i class="ti ti-books"></i>No subjects yet</div>' :
-    b.subjects.map(s => `
+    b.subjects.map((s, si) => `
       <div class="row" onclick="openSubject('${bid}','${s._id}')">
-        <div class="row-icon" style="background:${s.color}22;border:1px solid ${s.color}44">${s.icon}</div>
+        <div class="row-icon" style="background:${_PASTEL[si % _PASTEL.length]}">${s.icon}</div>
         <div class="row-info">
           <div class="row-name">${s.name}</div>
           <div class="row-sub">${s.chapters.length} chapters</div>
@@ -1371,21 +1311,52 @@ function openBatch(bid) {
 }
 
 // ── Open Subject ──────────────────────────────────────────────────────────────
+// Design palette used for number / icon tiles (peach · mint · lavender · sky)
+var _PASTEL = ['#FFD9C2', '#CDEBDD', '#DCD6F7', '#CFE6F5'];
+// Dark progress card shown at the top of the Chapters page
+function _subjSummaryHtml(s) {
+  var all = [];
+  (s.chapters || []).forEach(function (c) { all = all.concat(_chapLectures(c)); });
+  if (!all.length) return '';
+  var d = all.filter(function (l) { return isLectureWatched(l._id); }).length, pct = Math.round(d / all.length * 100);
+  return '<div class="chp-sum"><div class="chp-sum-top"><b>' + pct + '%</b><span>' + d + ' of ' + all.length + ' lectures \u00b7 ' + s.chapters.length + ' chapters</span></div>' +
+         '<div class="chp-sum-bar"><i style="width:' + pct + '%"></i></div></div>';
+}
+
+// Watched progress for a chapter (counts lectures inside units too)
+function _chapLectures(c) {
+  var all = (c.lectures || []).slice();
+  (c.units || []).forEach(function (u) { all = all.concat(u.lectures || []); });
+  return all.filter(function (l) { return !l.comingSoon; });
+}
+function _chapDoneText(c) {
+  var all = _chapLectures(c); if (!all.length) return '';
+  var d = all.filter(function (l) { return isLectureWatched(l._id); }).length;
+  return d ? ' \u00b7 ' + d + ' done' : '';
+}
+function _chapBarHtml(c) {
+  var all = _chapLectures(c); if (!all.length) return '';
+  var d = all.filter(function (l) { return isLectureWatched(l._id); }).length;
+  return '<div class="chap-bar"><div style="width:' + Math.round(d / all.length * 100) + '%"></div></div>';
+}
+
 function openSubject(bid, sid) {
   _currentOpenBid = bid; _currentOpenSid = sid; _currentOpenCid = null; _currentOpenUid = null;
   var b = batches.find(x => x._id === bid);
   var s = b && b.subjects.find(x => x._id === sid);
   if (!s) return;
   document.getElementById('chapPageTitle').textContent = s.name;
-  document.getElementById('chapPageSub').textContent = s.chapters.length + ' chapters';
+  document.getElementById('chapPageSub').textContent = b.name;
+  document.getElementById('chapSummary').innerHTML = _subjSummaryHtml(s);
   var list = document.getElementById('chapterList');
   list.innerHTML = !s.chapters.length ? '<div class="empty"><i class="ti ti-layers"></i>No chapters yet</div>' :
     s.chapters.map((c,i) => `
       <div class="chap-row" onclick="openChapter('${bid}','${sid}','${c._id}')">
-        <div class="chap-num" style="background:${s.color}">${i+1}</div>
+        <div class="chap-num" style="background:${_PASTEL[i % _PASTEL.length]}">${String(i + 1).padStart(2, '0')}</div>
         <div class="chap-info">
           <div class="chap-name">${c.name}</div>
-          <div class="chap-sub">${c.units.length ? c.units.length+' units' : c.lectures.length+' lectures'}</div>
+          <div class="chap-sub">${c.units.length ? c.units.length+' units' : c.lectures.length+' lectures'}${_chapDoneText(c)}</div>
+          ${_chapBarHtml(c)}
         </div>
         <i class="ti ti-chevron-right row-arrow"></i>
       </div>`).join('');
@@ -1422,14 +1393,14 @@ function openChapter(bid, sid, cid) {
     // Direct lectures also shown in separate section
     if (c.lectures && c.lectures.length > 0) {
       html += `<div style="padding:14px 0 8px;font-size:11px;font-weight:600;color:var(--text2);letter-spacing:1.2px;text-transform:uppercase">OTHER LECTURES</div>`;
-      html += c.lectures.map((l,i) => _lecRowHtml(l, i)).join('');
+      html += _lecPickerHtml(c.lectures);
     }
   } else {
     // No units — show lectures directly
     document.getElementById('unitPageSub').textContent = c.lectures.length + ' lectures';
     document.getElementById('unitSecLabel').textContent = 'LECTURES';
     html = !c.lectures.length ? '<div class="empty"><i class="ti ti-video"></i>No lectures yet</div>' :
-      c.lectures.map((l,i) => _lecRowHtml(l, i)).join('');
+      _lecPickerHtml(c.lectures);
   }
   document.getElementById('unitList').innerHTML = html;
   goTo('units');
@@ -1447,7 +1418,7 @@ function openUnit(bid, sid, cid, uid) {
   document.getElementById('lecPageTitle').textContent = u.name;
   document.getElementById('lecPageSub').textContent = u.lectures.length + ' lectures';
   document.getElementById('lectureList').innerHTML = !u.lectures.length ? '<div class="empty"><i class="ti ti-video"></i>No lectures yet</div>' :
-    u.lectures.map((l,i) => _lecRowHtml(l, i)).join('');
+    _lecPickerHtml(u.lectures);
   goTo('lectures');
 }
 
@@ -1749,7 +1720,7 @@ async function loadRewardsSummary() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await securePersonalFetch('/api/rewards/summary/' + uid);
+    var r = await fetch('/api/rewards/summary/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load rewards');
     rewardsSummary = data;
@@ -1860,7 +1831,7 @@ async function redeemReferralAdsFree() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await securePersonalFetch('/api/rewards/redeem-referral-adsfree', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: uid }) });
+    var r = await fetch('/api/rewards/redeem-referral-adsfree', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: uid }) });
     var d = await r.json();
     if (!d.success) { toast(d.error || 'Redeem failed', 'error'); return; }
     toast('✨ ' + d.daysGranted + ' din ka Ads-Free mil gaya! 🎉', 'success');
@@ -1914,7 +1885,7 @@ async function openRewardModal(rewardType) {
   if (rewardType === 'batch24h' || rewardType === 'batch7d') {
     var uid = getUserId();
     try {
-      var r = await securePersonalFetch('/api/rewards/eligible-batches/' + uid);
+      var r = await fetch('/api/rewards/eligible-batches/' + uid);
       var data = await r.json();
       _rewardEligibleBatches = data.batches || [];
     } catch(e) {
@@ -2036,7 +2007,7 @@ async function confirmRedeem() {
     // Raw fetch (not apiFetch) so we can parse the server's clean {error:"..."}
     // JSON message ourselves — apiFetch's error path throws the raw response
     // text instead, which would show ugly unparsed JSON in the toast.
-    var res = await securePersonalFetch('/api/rewards/redeem', {
+    var res = await fetch('/api/rewards/redeem', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -2078,7 +2049,7 @@ async function openRewardHistory() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await securePersonalFetch('/api/rewards/history/' + uid);
+    var r = await fetch('/api/rewards/history/' + uid);
     var data = await r.json();
     var history = data.history || [];
     if (!history.length) {
@@ -2118,7 +2089,7 @@ async function loadSpinStatus() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await securePersonalFetch('/api/spin/status/' + uid);
+    var r = await fetch('/api/spin/status/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load spin status');
     spinStatus = data;
@@ -2211,7 +2182,7 @@ async function startSpin() {
 
   // 1. Get a fresh spin token
   try {
-    var r = await securePersonalFetch('/api/spin/token/' + uid, { method: 'POST' });
+    var r = await fetch('/api/spin/token/' + uid, { method: 'POST' });
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Could not start spin');
     _spinToken = data.token;
@@ -2267,7 +2238,7 @@ async function startSpin() {
   if (btn) btn.innerHTML = '<i class="ti ti-loader-2" style="animation:spin 0.8s linear infinite;display:inline-block"></i> Spinning...';
 
   try {
-    var r2 = await securePersonalFetch('/api/spin/claim/' + uid, {
+    var r2 = await fetch('/api/spin/claim/' + uid, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: _spinToken }),
@@ -2317,7 +2288,7 @@ function toggleTheme(isLight) {
 
 function initTheme() {
   var saved = localStorage.getItem('edubot_theme');
-  if (saved === 'light') {
+  if (saved !== 'dark') {                 // new look: cream/light unless the user chose dark
     document.body.classList.add('light-mode');
     var toggle = document.getElementById('themeToggle');
     if (toggle) toggle.checked = true;
@@ -2369,7 +2340,6 @@ function loadAdsgramSdk(blockId) {
       } catch (e) { console.error('AdsGram init failed:', e); resolve(false); }
     };
     s.onerror = function() { resolve(false); };
-    setTimeout(function() { resolve(false); }, 8000); // script request stalled (blocked host / VPN) — don't hang init()
     document.head.appendChild(s);
   });
   return _adsgramSdkPromise;
@@ -2402,7 +2372,6 @@ function loadMonetagSdk(zoneId) {
     s.setAttribute('data-sdk', 'show_' + zoneId);
     s.onload = function() { resolve(true); };
     s.onerror = function() { resolve(false); };
-    setTimeout(function() { resolve(false); }, 8000); // script request stalled (blocked host / VPN) — don't hang init()
     document.head.appendChild(s);
   });
   return _monetagSdkPromise;
@@ -2537,6 +2506,7 @@ function startAdBlockerMonitoring() {
 
 // Moderation preview: focus on actual educational content while ads are paused.
 function applyModerationUI() {
+  if (window.RewardsUI) RewardsUI.setAdsPaused(!!_adsPaused);
   if (!_adsPaused) return;
   ['navEarn', 'navAccess', 'adsFreeBadge', 'adsFreeBanner', 'homeTimerBar'].forEach(function(id) {
     var el = document.getElementById(id);
@@ -2558,8 +2528,11 @@ function applyModerationUI() {
 }
 async function checkAdminAccess() {
   try {
-    var config = await (await _fetchT('/api/config')).json();
+    var config = await (await fetch('/api/config')).json();
     if (config.botUsername) window._botUsername = config.botUsername;
+    window._maxActiveVideos = config.maxActiveVideos || 3;      // lecture videos allowed in the chat at once
+    window._dailyVideoLimit = config.dailyVideoLimit || 10;
+    try { var _u = Telegram.WebApp.initDataUnsafe && Telegram.WebApp.initDataUnsafe.user; window._isOwnerUser = !!(_u && config.ownerId && Number(_u.id) === Number(config.ownerId)); } catch (_) {}
     if (config.upiId) window._upiId = config.upiId;
     if (config.upiName) window._upiName = config.upiName;
     if (config.contactLink) window._contactLink = config.contactLink;
@@ -2578,7 +2551,7 @@ async function checkAdminAccess() {
 
     // Role state comes from a signed Telegram initData check on the server.
     // Never trust a client-side UID comparison for delegated admins.
-    var roleRes = await _fetchT('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
+    var roleRes = await fetch('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
     var role = await roleRes.json();
     isOwner = !!role.isOwner;
     isAdmin = !!role.isAdmin;
@@ -2600,7 +2573,6 @@ async function apiFetch(url, method, body) {
   try {
     var r = await fetch(url, opts);
     clearTimeout(timer);
-    if (r.status === 401) { _handleSessionExpired(); throw new Error('Session expired'); }
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   } catch(e) {
@@ -3563,7 +3535,7 @@ async function applyCoupon() {
   btn.disabled = true; btn.textContent = '...';
   cs.className = 'pay-coupon-status'; cs.textContent = '';
   try {
-    var r = await securePersonalFetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
+    var r = await fetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
     var d = await r.json();
     if (!r.ok) {
       _payAppliedCoupon = null;
@@ -3598,7 +3570,7 @@ async function applyCouponPaytm() {
   btn.disabled = true; btn.textContent = '...';
   cs.className = 'pay-coupon-status'; cs.textContent = '';
   try {
-    var r = await securePersonalFetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
+    var r = await fetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
     var d = await r.json();
     if (!r.ok) {
       _payAppliedCoupon = null;
@@ -3643,7 +3615,7 @@ async function payWithPaytm() {
       discountPct: _payAppliedCoupon ? _payAppliedCoupon.discountPct : null,
       finalAmount: _payAppliedCoupon ? _payAppliedCoupon.finalAmount : null,
     };
-    var r = await securePersonalFetch('/api/paytm/initiate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    var r = await fetch('/api/paytm/initiate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     var d = await r.json();
     if (!d.success) throw new Error((d.error && d.error.message) || 'Could not start checkout');
     var data = d.data;
@@ -3673,7 +3645,7 @@ async function applyCouponRazorpay() {
   btn.disabled = true; btn.textContent = '...';
   cs.className = 'pay-coupon-status'; cs.textContent = '';
   try {
-    var r = await securePersonalFetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
+    var r = await fetch('/api/coupons/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, batchId: _payBatchId }) });
     var d = await r.json();
     if (!r.ok) {
       _payAppliedCoupon = null;
@@ -3890,7 +3862,7 @@ async function submitPayment() {
       discountPct: _payAppliedCoupon ? _payAppliedCoupon.discountPct : null,
       finalAmount: _payAppliedCoupon ? _payAppliedCoupon.finalAmount : null,
     };
-    var r = await securePersonalFetch('/api/pay-request', {
+    var r = await fetch('/api/pay-request', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -4158,23 +4130,11 @@ var _adWatching = false; // prevent double-click while ad loads
 var _watchedLectures = {};       // lectureId -> true, populated from the server
 var _watchedLecturesLoaded = false;
 
-// ── New-User Grace Period ─────────────────────────────────────────────────────
-// New users used to hit the force-join wall (and the daily-access ad wall)
-// before they'd even seen one lecture — too many channels to join up front,
-// so they'd just leave. Now: the first FREE_LECTURE_LIMIT distinct lectures
-// are free of BOTH gates. From the next new lecture onward (the 3rd one),
-// both the force-join check and the daily-access check apply as normal.
-// Re-opening a lecture already counted here never re-triggers the gate.
-var FREE_LECTURE_LIMIT = 2;
-function _withinFreeLectureTrial() {
-  return Object.keys(_watchedLectures).length < FREE_LECTURE_LIMIT;
-}
-
 async function _loadWatchedLectures() {
   var uid = getUserId();
   if (!uid) return;
   try {
-    var r = await securePersonalFetch('/api/watched/' + uid);
+    var r = await fetch('/api/watched/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load watched lectures');
     _watchedLectures = {};
@@ -4209,7 +4169,7 @@ function isLectureWatched(lid) {
 function _syncWatchedToServer(lid, watched) {
   var uid = getUserId();
   if (!uid) return;
-  securePersonalFetch('/api/watched/' + uid, {
+  fetch('/api/watched/' + uid, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ lectureId: lid, watched: watched }),
@@ -4217,32 +4177,6 @@ function _syncWatchedToServer(lid, watched) {
 }
 
 // Called automatically when the user taps the actual "Lecture" open button
-// Called by the "Lecture" button (real lecture lists, not the Demo popup —
-// demos stay free previews as before). First FREE_LECTURE_LIMIT new lectures
-// open straight away; from the 3rd new one onward this requires force-join
-// + daily access first, same as the existing premium-batch gate pattern.
-async function handleLectureOpen(lid) {
-  var lecture = _popupLectures[lid];
-  if (!lecture || !lecture.link) return;
-
-  var isNewOpen = !isLectureWatched(lid);
-  if (isNewOpen && !_withinFreeLectureTrial() && !canBypassRestrictions()) {
-    var joined = await checkForceJoin();
-    if (!joined) {
-      toast('Pehle required group(s) join karke verify karo, phir lecture khulega.', 'error');
-      return;
-    }
-    if (!hasAccess()) {
-      toast('Is lecture ke liye daily access lena hoga — Access tab me ja kar ad dekho.', 'error');
-      switchNavTab('access');
-      return;
-    }
-  }
-
-  markLectureWatched(lid);
-  openLecLink(lecture.link, 'lecture');
-}
-
 function markLectureWatched(lid) {
   if (!lid || _watchedLectures[lid]) return; // already marked — no-op, avoids pointless re-render/request
   _watchedLectures[lid] = true;
@@ -4285,7 +4219,7 @@ function _lecRowHtml(l, i) {
     ? '<div style="margin-top:6px"><span class="coming-soon-badge">🔜 Coming Soon</span></div>'
     : `<div class="lec-mini-btns">
         ${l.isDemo ? '<span class="demo-badge" style="margin-right:4px">DEMO</span>' : ''}
-        ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${l._id}" onclick="handleLectureOpen(this.dataset.lid)"><i class="ti ti-player-play-filled"></i> Lecture</button>` : ''}
+        ${l.link ? `<button class="lec-mini-btn lec-mini-watch" data-lid="${l._id}" onclick="markLectureWatched(this.dataset.lid);openLecLink(_popupLectures[this.dataset.lid].link,'lecture')"><i class="ti ti-player-play-filled"></i> Lecture</button>` : ''}
         ${l.notes ? `<button class="lec-mini-btn lec-mini-notes" data-lid="${l._id}" onclick="openLecLink(_popupLectures[this.dataset.lid].notes,'notes')"><i class="ti ti-notes"></i> Notes</button>` : ''}
       </div>`;
   return `
@@ -4381,7 +4315,7 @@ function hasAccess() {
 // batches, via the ADS_FREE_PLAN_IDS sentinel "batchId"s.
 async function loadAdsFreeStatus() {
   try {
-    var r = await securePersonalFetch('/api/adsfree/status?userId=' + encodeURIComponent(getUserId()));
+    var r = await fetch('/api/adsfree/status?userId=' + encodeURIComponent(getUserId()));
     var d = await r.json();
     if (d.success) {
       window._adsFreeActive = !!d.data.active;
@@ -4507,7 +4441,7 @@ async function loadAccess() {
   // Verify with server in background
   try {
     userId = getUserId();
-    var r = await securePersonalFetch('/api/access/' + userId);
+    var r = await fetch('/api/access/' + userId);
     var data = await r.json();
     if (typeof data.claimsToday === 'number') claimsToday = data.claimsToday;
     if (data.hasAccess && data.expiresAt) {
@@ -4523,7 +4457,7 @@ async function loadAccess() {
 async function grantAccessDB() {
   try {
     userId = getUserId();
-    var r = await securePersonalFetch('/api/access/' + userId, { method: 'POST' });
+    var r = await fetch('/api/access/' + userId, { method: 'POST' });
     var data = await r.json();
     if (data.expiresAt) accessExpiresAt = data.expiresAt;
   } catch(e) {}
@@ -4549,6 +4483,9 @@ function formatCountdown() {
 function switchNavTab(tab) {
   if (_adsPaused && (tab === 'earn' || tab === 'access')) tab = 'home';
   currentTab = tab;
+  if (tab !== 'study' && window.Study) Study.leave();
+  if (window.RewardsUI) RewardsUI.onTab(tab);
+  var _ns = document.getElementById('navStudy'); if (_ns) _ns.classList.toggle('active', tab === 'study');
   document.getElementById('navHome').classList.toggle('active', tab === 'home');
   document.getElementById('navAccess').classList.toggle('active', tab === 'access');
   document.getElementById('navRefer').classList.toggle('active', tab === 'refer');
@@ -4586,7 +4523,36 @@ function switchNavTab(tab) {
     return;
   }
 
+  if (tab === 'profile') {
+    document.querySelectorAll('.page').forEach(function(p) {
+      p.style.transition = 'none';
+      p.style.transform = 'translateX(100%)';
+      p.classList.remove('active');
+    });
+    var profEl = document.getElementById('page-profile');
+    profEl.style.transform = '';
+    profEl.classList.add('active');
+    if (tg) tg.BackButton.hide();
+    if (window.RewardsUI) RewardsUI.renderProfile();
+    return;
+  }
+
+  if (tab === 'study') {
+    document.querySelectorAll('.page').forEach(function(p) {
+      p.style.transition = 'none';
+      p.style.transform = 'translateX(100%)';
+      p.classList.remove('active');
+    });
+    var studyEl = document.getElementById('page-study');
+    studyEl.style.transform = '';
+    studyEl.classList.add('active');
+    if (tg) tg.BackButton.hide();
+    if (window.Study) Study.open();
+    return;
+  }
+
   if (tab === 'home') {
+    if (window.Study && Study.homeCard) Study.homeCard();
     var homeEl = document.getElementById('page-home');
     // Deactivate ALL pages instantly, then bring home forward cleanly
     document.querySelectorAll('.page').forEach(function(p) {
@@ -4785,7 +4751,7 @@ async function watchAd() {
   // Get one-time token from server
   try {
     userId = getUserId();
-    var r = await securePersonalFetch('/api/access/token/' + userId, { method: 'POST' });
+    var r = await fetch('/api/access/token/' + userId, { method: 'POST' });
     var data = await r.json();
     if (typeof data.claimsToday === 'number') claimsToday = data.claimsToday;
     if (!data.token) throw new Error(data.error || 'No token');
@@ -4870,7 +4836,7 @@ async function claimAccess() {
   try {
     userId = getUserId();
     // Send claim request to server with token
-    var r = await securePersonalFetch('/api/access/claim/' + userId, {
+    var r = await fetch('/api/access/claim/' + userId, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: _adToken })
@@ -4939,10 +4905,6 @@ async function checkForceJoin() {
   // Check if force join is required from config (already fetched in checkAdminAccess)
   if (!_fjRequired) return true;
 
-  // Grace period: new users skip the gate until they've opened their first
-  // couple of lectures (see FREE_LECTURE_LIMIT above).
-  if (_withinFreeLectureTrial()) return true;
-
   var userId = getUserId();
   if (!userId) {
     // Not in Telegram context — skip gate (will fail auth anyway)
@@ -4950,9 +4912,9 @@ async function checkForceJoin() {
   }
 
   try {
-    var r = await _fetchT('/api/force-join/check', {
+    var r = await fetch('/api/force-join/check', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' , 'x-tg-init-data': tg ? tg.initData : '' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId }),
     });
     var data = await r.json();
@@ -5038,7 +5000,7 @@ async function verifyForceJoin() {
   try {
     var r = await fetch('/api/force-join/check', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' , 'x-tg-init-data': tg ? tg.initData : '' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId }),
     });
     var data = await r.json();
@@ -5214,142 +5176,59 @@ async function reportDeviceFingerprint() {
   } catch (e) { /* never let this affect the app */ }
 }
 
-// ── App startup ───────────────────────────────────────────────────────────────
-// The "Verifying" splash only waits for what is REQUIRED to decide what the user
-// may see: config/role, maintenance, ban, force-join, and the home data.
-// Everything else (device fingerprint, ad SDK loading, ad-blocker detection) runs
-// in the background and can NEVER hold the splash — previously those were awaited
-// serially inside this function, so one blocked ad host or stalled request kept
-// users on "Verifying" forever.
-// ── Splash diagnostics ────────────────────────────────────────────────────────
-// Records which startup step is currently running. If the splash is still up after
-// 8s, it shows that step name + elapsed time and a Retry button, so a user who is
-// stuck can send a screenshot that says exactly which request is hanging.
-var _vsStep = 'start', _vsT0 = Date.now(), _vsTimes = [];
-function _vsMark(name) {
-  var now = Date.now();
-  if (_vsStep) _vsTimes.push(_vsStep + ' ' + (now - _vsT0) + 'ms');
-  _vsStep = name; _vsT0 = now;
-}
-function _vsReport() {
-  var D = window._dbg || { net: [], errs: [] }, L = [];
-  var w = window.Telegram && window.Telegram.WebApp, uid = '';
-  try { uid = getUserId(); } catch (e) {}
-  L.push('EduBot debug report');
-  L.push('user: ' + uid + ' | step: ' + _vsStep + ' (' + Math.round((Date.now() - _vsT0) / 1000) + 's) | total: ' + Math.round((Date.now() - D.t0) / 1000) + 's');
-  L.push('online: ' + navigator.onLine + ' | tg: ' + (w ? (w.platform + ' v' + w.version) : 'none'));
-  var c = navigator.connection; if (c) L.push('net: ' + (c.effectiveType || '') + ' rtt=' + (c.rtt || '') + ' down=' + (c.downlink || ''));
-  L.push('timings: ' + (_vsTimes.join(' | ') || '-'));
-  L.push('requests:');
-  D.net.slice(-14).forEach(function (r) { L.push('  ' + r.u + ' → ' + r.s + ' ' + (r.ms != null ? r.ms + 'ms' : (Math.round((Date.now() - r.t) / 1000) + 's waiting'))); });
-  L.push('errors:');
-  (D.errs.length ? D.errs.slice(-8) : ['none']).forEach(function (e) { L.push('  ' + e); });
-  L.push('ua: ' + navigator.userAgent);
-  return L.join('\n');
-}
-function _vsCopyReport(btn) {
-  var text = _vsReport(), ok = false;
-  try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text); ok = true; } } catch (e) {}
-  if (!ok) {
-    var ta = document.getElementById('vsRepTa');
-    if (!ta) { ta = document.createElement('textarea'); ta.id = 'vsRepTa'; ta.readOnly = true; ta.style.cssText = 'width:260px;height:110px;margin-top:8px;font-size:10px;background:var(--surface2);color:var(--text);border:1px solid var(--accent);border-radius:8px;padding:6px'; btn.parentNode.appendChild(ta); }
-    ta.value = text; ta.focus(); ta.select();
-    try { ok = document.execCommand('copy'); } catch (e) {}
-  }
-  btn.textContent = ok ? '✅ Copied — Contact Support ko bhejo' : 'Select & copy the text below';
-}
-(function _vsSlowWatch() {
-  setTimeout(function () {
-    var el = document.getElementById('verifyingScreen');
-    if (!el || el.classList.contains('vs-gone') || el.classList.contains('vs-hide')) return;
-    var box = document.createElement('div');
-    box.id = 'vsSlow';
-    box.style.cssText = 'margin-top:16px;text-align:center;font-size:11px;color:var(--text3);max-width:300px';
-    box.innerHTML = '<div id="vsSlowTxt"></div><div style="margin-top:8px">' +
-      '<button onclick="location.reload()" style="background:transparent;border:1px solid var(--accent);color:var(--accent);padding:6px 14px;border-radius:14px;font-size:12px;margin-right:6px">Retry</button>' +
-      '<button onclick="_vsCopyReport(this)" style="background:transparent;border:1px solid var(--text3);color:var(--text2);padding:6px 14px;border-radius:14px;font-size:12px">Copy error details</button></div>' +
-      '<div style="margin-top:6px;font-size:10px">Atka rahe to "Copy error details" dabake Contact Support ko bhejo</div>';
-    el.appendChild(box);
-    var txt = box.querySelector('#vsSlowTxt');
-    (function tick() {
-      if (el.classList.contains('vs-gone') || el.classList.contains('vs-hide')) { box.remove(); return; }
-      var D = window._dbg || { net: [], errs: [] };
-      var pend = D.net.filter(function (r) { return r.s === 'pending'; }).slice(-2).map(function (r) { return r.u + ' (' + Math.round((Date.now() - r.t) / 1000) + 's)'; });
-      var last = D.errs.length ? D.errs[D.errs.length - 1] : '';
-      txt.textContent = 'Slow · step: ' + _vsStep + (pend.length ? ' · waiting: ' + pend.join(', ') : '') + (last ? ' · ' + last.slice(0, 70) : '');
-      setTimeout(tick, 1000);
-    })();
-  }, 6000);
-})();
-
 async function init() {
-  try {
-    initTheme();
-    _animateVsBar();
-    _vsMark('config+watched');
+  initTheme();
+  _loadWatchedLectures();
+  _animateVsBar();
+  await checkAdminAccess();
 
-    // Independent of each other → run in parallel.
-    await Promise.all([
-      _loadWatchedLectures(), // checkForceJoin() uses the watched count for its grace period
-      checkAdminAccess()      // config + role (sets _fjRequired, _adProvider, isAdmin, ...)
-    ]);
+  var underMaintenance = await checkMaintenanceMode();
+  if (underMaintenance) { _hideVS(); return; }
 
-    // Access gates: either one shows its own full-screen gate; the splash goes away in finally.
-    _vsMark('maintenance+ban');
-    var gates = await Promise.all([checkMaintenanceMode(), checkBanStatus()]);
-    if (gates[0] || gates[1]) return;
+  if (!isAdmin) reportDeviceFingerprint(); // staff accounts are excluded from same-device/IP alerts
+  if (!canBypassRestrictions()) await loadAdsFreeStatus(); // resolve paid state BEFORE any ad SDK is loaded
 
-    if (!isAdmin) reportDeviceFingerprint(); // fire-and-forget (staff excluded from same-device/IP alerts)
-
-    // Paid/ads-free state must be known BEFORE any ad SDK loads, so it is fetched once
-    // here; the home-data load below and the background ad pipeline both reuse it.
-    var adsFreeStatus = canBypassRestrictions() ? Promise.resolve() : loadAdsFreeStatus();
-    _startAdsPipeline(adsFreeStatus); // background — deliberately NOT awaited
-
-    _vsMark('force-join');
-    var passed = await checkForceJoin();
-    if (!passed) return;
-
-    _vsMark('home data (batches/access/rewards)');
-    await Promise.all([load(), loadAccess(), loadAnnouncements(), loadRewardsSummary(), adsFreeStatus]);
-    var dot = document.getElementById('accessDot');
-    if (dot) dot.style.background = hasAccess() ? 'var(--green)' : 'var(--red)';
-    var banner = document.getElementById('accessBanner');
-    if (banner) banner.innerHTML = '';
-    var lockedMsg = document.getElementById('lockedMsg');
-    if (lockedMsg) lockedMsg.style.display = 'none';
-    var batchSection = document.getElementById('batchSection');
-    if (batchSection) batchSection.style.display = '';
-    updateHomeTimer();
-    if (hasAccess()) startCountdown();
-  } catch (e) {
-    console.error('init() failed:', e);
-  } finally {
-    _vsMark('done'); console.log('startup timings:', _vsTimes.join(' | '));
-    _hideVS(); // runs on every path: success, gate shown, early return, or error
-  }
-
-  // Post-load popups (need the app visible; never block it).
-  try {
-    var giveawayShown = await maybeShowGiveawayAd();
-    if (!giveawayShown && !_adsPaused) maybeShowAdsFreeAd();
-  } catch (e) { console.error('post-init popups failed:', e); }
-}
-
-// Ad SDK load + ad-blocker wall, off the startup critical path. If the SDK host is
-// blocked/slow this simply resolves late (or shows the ad-block gate over the app,
-// which sits above the app but below nothing the user needs) — it can't freeze startup.
-async function _startAdsPipeline(adsFreeStatus) {
-  try {
-    if (canBypassRestrictions()) return;
-    await adsFreeStatus;                       // paid users must never load ad SDKs
-    if (window._adsFreeActive) return;
+  // Only free users should ever load Monetag. This prevents a paid Ads-Free
+  // user from inheriting an SDK/session that was initialized before their
+  // subscription status was known.
+  if (!canBypassRestrictions() && !window._adsFreeActive) {
     if (_adProvider === 'adsgram') await loadAdsgramSdk(_adsgramBlockId);
     else if (_adProvider === 'monetag') await loadMonetagSdk(window._monetagZoneConfig || '11502469');
-    await checkAdBlocker();                    // shows #adBlockGate itself when blocked
-  } catch (e) { console.error('ads pipeline failed:', e); }
+  }
+
+  if (!canBypassRestrictions()) {
+    var adBlocked = await checkAdBlocker();
+    if (adBlocked) { _hideVS(); return; }
+  }
+
+  var banned = await checkBanStatus();
+  if (banned) {
+    _hideVS();
+    return;
+  }
+
+  var passed = await checkForceJoin();
+  if (!passed) {
+    _hideVS();
+    return;
+  }
+
+  await Promise.all([load(), loadAccess(), loadAnnouncements(), loadRewardsSummary()]);
+  var dot = document.getElementById('accessDot');
+  if (dot) dot.style.background = hasAccess() ? 'var(--green)' : 'var(--red)';
+  var banner = document.getElementById('accessBanner');
+  if (banner) banner.innerHTML = '';
+  var lockedMsg = document.getElementById('lockedMsg');
+  if (lockedMsg) lockedMsg.style.display = 'none';
+  var batchSection = document.getElementById('batchSection');
+  if (batchSection) batchSection.style.display = '';
+  updateHomeTimer();
+  if (hasAccess()) startCountdown();
+  _hideVS();
+  var giveawayShown = await maybeShowGiveawayAd();
+  if (!giveawayShown && !_adsPaused) maybeShowAdsFreeAd();
 }
-if (_isInsideTelegram) init(); // outside Telegram, notTelegramGate is already shown and nothing else should run
+init();
 
 </script>
 <script>
@@ -5983,7 +5862,7 @@ async function loadReferStats() {
 
   // Fetch stats from server
   try {
-    var r = await securePersonalFetch('/api/refer/stats/' + uid);
+    var r = await fetch('/api/refer/stats/' + uid);
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed to load stats');
     var countEl = document.getElementById('referCount');
@@ -6035,7 +5914,7 @@ async function loadGiveawayStatus() {
   var referCard = document.getElementById('referLinkCard');
   if (!uid || !card) return;
   try {
-    var r = await securePersonalFetch('/api/giveaway/status/' + uid);
+    var r = await fetch('/api/giveaway/status/' + uid);
     var data = await r.json();
     if (!data.active) { card.style.display = 'none'; if (referCard) referCard.style.display = ''; return; }
     card.style.display = '';
@@ -6116,7 +5995,7 @@ async function maybeShowGiveawayAd() {
   var uid = getUserId();
   if (!uid) return false;
   try {
-    var r = await securePersonalFetch('/api/giveaway/status/' + uid);
+    var r = await fetch('/api/giveaway/status/' + uid);
     var data = await r.json();
     if (!data.active || data.participating || !data.giveawayId) return false;
     var dismissKey = 'giveawayAdDismissed_' + data.giveawayId;
@@ -6159,7 +6038,7 @@ var _announcements = [];
 
 async function loadAnnouncements() {
   try {
-    var r = await _fetchT('/api/announcements');
+    var r = await fetch('/api/announcements');
     _announcements = await r.json() || [];
     _updateBellBadge();
   } catch(e) {
@@ -6375,5 +6254,12 @@ async function adminDeleteCoupon(id) {
 }
 </script>
 
+<script src="/lecture-picker.js"></script>
+<script src="/study.js"></script>
+<script src="/study-social.js"></script>
+<script src="/rewards-ui.js"></script>
+<script src="/quotes.js"></script>
+<script src="/home-ui.js"></script>
+<script src="/admin-ui.js"></script>
 </body>
 </html>
