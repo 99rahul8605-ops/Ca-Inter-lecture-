@@ -1099,10 +1099,27 @@ function securePersonalFetch(url, options) {
   var webApp = window.Telegram && window.Telegram.WebApp;
   if (webApp && webApp.initData) headers.set('x-tg-init-data', webApp.initData);
   opts.headers = headers;
+  // Timeout: a stalled request (bad network / VPN / blocked route) must never
+  // leave the app hanging on the "Verifying" splash forever.
+  if (!opts.signal && typeof AbortController === 'function') {
+    var _ac = new AbortController();
+    opts.signal = _ac.signal;
+    setTimeout(function () { try { _ac.abort(); } catch (e) {} }, 15000);
+  }
   return fetch(url, opts).then(function (r) {
     if (r.status === 401) _handleSessionExpired();
     return r;
   });
+}
+// Plain fetch with a timeout (for the calls that don't go through securePersonalFetch/apiFetch)
+function _fetchT(url, opts, ms) {
+  opts = Object.assign({}, opts || {});
+  if (typeof AbortController === 'function') {
+    var ac = new AbortController();
+    opts.signal = ac.signal;
+    setTimeout(function () { try { ac.abort(); } catch (e) {} }, ms || 12000);
+  }
+  return fetch(url, opts);
 }
 
 // ── Stale-session recovery ────────────────────────────────────────────────────
@@ -2326,6 +2343,7 @@ function loadAdsgramSdk(blockId) {
       } catch (e) { console.error('AdsGram init failed:', e); resolve(false); }
     };
     s.onerror = function() { resolve(false); };
+    setTimeout(function() { resolve(false); }, 8000); // script request stalled (blocked host / VPN) — don't hang init()
     document.head.appendChild(s);
   });
   return _adsgramSdkPromise;
@@ -2358,6 +2376,7 @@ function loadMonetagSdk(zoneId) {
     s.setAttribute('data-sdk', 'show_' + zoneId);
     s.onload = function() { resolve(true); };
     s.onerror = function() { resolve(false); };
+    setTimeout(function() { resolve(false); }, 8000); // script request stalled (blocked host / VPN) — don't hang init()
     document.head.appendChild(s);
   });
   return _monetagSdkPromise;
@@ -2513,7 +2532,7 @@ function applyModerationUI() {
 }
 async function checkAdminAccess() {
   try {
-    var config = await (await fetch('/api/config')).json();
+    var config = await (await _fetchT('/api/config')).json();
     if (config.botUsername) window._botUsername = config.botUsername;
     if (config.upiId) window._upiId = config.upiId;
     if (config.upiName) window._upiName = config.upiName;
@@ -2533,7 +2552,7 @@ async function checkAdminAccess() {
 
     // Role state comes from a signed Telegram initData check on the server.
     // Never trust a client-side UID comparison for delegated admins.
-    var roleRes = await fetch('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
+    var roleRes = await _fetchT('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
     var role = await roleRes.json();
     isOwner = !!role.isOwner;
     isAdmin = !!role.isAdmin;
@@ -4905,7 +4924,7 @@ async function checkForceJoin() {
   }
 
   try {
-    var r = await fetch('/api/force-join/check', {
+    var r = await _fetchT('/api/force-join/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' , 'x-tg-init-data': tg ? tg.initData : '' },
       body: JSON.stringify({ userId }),
@@ -5169,57 +5188,74 @@ async function reportDeviceFingerprint() {
   } catch (e) { /* never let this affect the app */ }
 }
 
+// ── App startup ───────────────────────────────────────────────────────────────
+// The "Verifying" splash only waits for what is REQUIRED to decide what the user
+// may see: config/role, maintenance, ban, force-join, and the home data.
+// Everything else (device fingerprint, ad SDK loading, ad-blocker detection) runs
+// in the background and can NEVER hold the splash — previously those were awaited
+// serially inside this function, so one blocked ad host or stalled request kept
+// users on "Verifying" forever.
 async function init() {
-  initTheme();
-  await _loadWatchedLectures(); // must resolve before checkForceJoin() below, which relies on the watched count to decide the grace period
-  _animateVsBar();
-  await checkAdminAccess();
+  try {
+    initTheme();
+    _animateVsBar();
 
-  var underMaintenance = await checkMaintenanceMode();
-  if (underMaintenance) { _hideVS(); return; }
+    // Independent of each other → run in parallel.
+    await Promise.all([
+      _loadWatchedLectures(), // checkForceJoin() uses the watched count for its grace period
+      checkAdminAccess()      // config + role (sets _fjRequired, _adProvider, isAdmin, ...)
+    ]);
 
-  if (!isAdmin) reportDeviceFingerprint(); // staff accounts are excluded from same-device/IP alerts
-  if (!canBypassRestrictions()) await loadAdsFreeStatus(); // resolve paid state BEFORE any ad SDK is loaded
+    // Access gates: either one shows its own full-screen gate; the splash goes away in finally.
+    var gates = await Promise.all([checkMaintenanceMode(), checkBanStatus()]);
+    if (gates[0] || gates[1]) return;
 
-  // Only free users should ever load Monetag. This prevents a paid Ads-Free
-  // user from inheriting an SDK/session that was initialized before their
-  // subscription status was known.
-  if (!canBypassRestrictions() && !window._adsFreeActive) {
+    if (!isAdmin) reportDeviceFingerprint(); // fire-and-forget (staff excluded from same-device/IP alerts)
+
+    // Paid/ads-free state must be known BEFORE any ad SDK loads, so it is fetched once
+    // here; the home-data load below and the background ad pipeline both reuse it.
+    var adsFreeStatus = canBypassRestrictions() ? Promise.resolve() : loadAdsFreeStatus();
+    _startAdsPipeline(adsFreeStatus); // background — deliberately NOT awaited
+
+    var passed = await checkForceJoin();
+    if (!passed) return;
+
+    await Promise.all([load(), loadAccess(), loadAnnouncements(), loadRewardsSummary(), adsFreeStatus]);
+    var dot = document.getElementById('accessDot');
+    if (dot) dot.style.background = hasAccess() ? 'var(--green)' : 'var(--red)';
+    var banner = document.getElementById('accessBanner');
+    if (banner) banner.innerHTML = '';
+    var lockedMsg = document.getElementById('lockedMsg');
+    if (lockedMsg) lockedMsg.style.display = 'none';
+    var batchSection = document.getElementById('batchSection');
+    if (batchSection) batchSection.style.display = '';
+    updateHomeTimer();
+    if (hasAccess()) startCountdown();
+  } catch (e) {
+    console.error('init() failed:', e);
+  } finally {
+    _hideVS(); // runs on every path: success, gate shown, early return, or error
+  }
+
+  // Post-load popups (need the app visible; never block it).
+  try {
+    var giveawayShown = await maybeShowGiveawayAd();
+    if (!giveawayShown && !_adsPaused) maybeShowAdsFreeAd();
+  } catch (e) { console.error('post-init popups failed:', e); }
+}
+
+// Ad SDK load + ad-blocker wall, off the startup critical path. If the SDK host is
+// blocked/slow this simply resolves late (or shows the ad-block gate over the app,
+// which sits above the app but below nothing the user needs) — it can't freeze startup.
+async function _startAdsPipeline(adsFreeStatus) {
+  try {
+    if (canBypassRestrictions()) return;
+    await adsFreeStatus;                       // paid users must never load ad SDKs
+    if (window._adsFreeActive) return;
     if (_adProvider === 'adsgram') await loadAdsgramSdk(_adsgramBlockId);
     else if (_adProvider === 'monetag') await loadMonetagSdk(window._monetagZoneConfig || '11502469');
-  }
-
-  if (!canBypassRestrictions()) {
-    var adBlocked = await checkAdBlocker();
-    if (adBlocked) { _hideVS(); return; }
-  }
-
-  var banned = await checkBanStatus();
-  if (banned) {
-    _hideVS();
-    return;
-  }
-
-  var passed = await checkForceJoin();
-  if (!passed) {
-    _hideVS();
-    return;
-  }
-
-  await Promise.all([load(), loadAccess(), loadAnnouncements(), loadRewardsSummary()]);
-  var dot = document.getElementById('accessDot');
-  if (dot) dot.style.background = hasAccess() ? 'var(--green)' : 'var(--red)';
-  var banner = document.getElementById('accessBanner');
-  if (banner) banner.innerHTML = '';
-  var lockedMsg = document.getElementById('lockedMsg');
-  if (lockedMsg) lockedMsg.style.display = 'none';
-  var batchSection = document.getElementById('batchSection');
-  if (batchSection) batchSection.style.display = '';
-  updateHomeTimer();
-  if (hasAccess()) startCountdown();
-  _hideVS();
-  var giveawayShown = await maybeShowGiveawayAd();
-  if (!giveawayShown && !_adsPaused) maybeShowAdsFreeAd();
+    await checkAdBlocker();                    // shows #adBlockGate itself when blocked
+  } catch (e) { console.error('ads pipeline failed:', e); }
 }
 if (_isInsideTelegram) init(); // outside Telegram, notTelegramGate is already shown and nothing else should run
 
@@ -6031,7 +6067,7 @@ var _announcements = [];
 
 async function loadAnnouncements() {
   try {
-    var r = await fetch('/api/announcements');
+    var r = await _fetchT('/api/announcements');
     _announcements = await r.json() || [];
     _updateBellBadge();
   } catch(e) {
