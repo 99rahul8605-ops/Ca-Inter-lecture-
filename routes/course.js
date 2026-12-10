@@ -1850,9 +1850,11 @@ const _channelInfoCache = new Map();
 async function getChannelInfo(chatId, botToken) {
   const now = Date.now();
   const cached = _channelInfoCache.get(chatId);
-  if (cached && now - cached.cachedAt < 10 * 60 * 1000) return cached;
+  if (cached && now - cached.cachedAt < (cached.failed ? 30 * 1000 : 10 * 60 * 1000)) return cached;
   try {
-    const chatRes = await fetch(`https://api.telegram.org/bot${botToken}/getChat?chat_id=${encodeURIComponent(chatId)}`);
+    // Hard timeout: Node's fetch has NO useful default (undici waits up to ~5 min),
+    // so a slow Telegram API used to hold every user's startup request open.
+    const chatRes = await fetch(`https://api.telegram.org/bot${botToken}/getChat?chat_id=${encodeURIComponent(chatId)}`, { signal: AbortSignal.timeout(4000) });
     const chatData = await chatRes.json();
     const chat = chatData.ok ? chatData.result : null;
     const title = chat ? (chat.title||chat.first_name||'') : '';
@@ -1863,7 +1865,34 @@ async function getChannelInfo(chatId, botToken) {
     const info = { title, username, photoUrl, redirectLink, cachedAt: now };
     _channelInfoCache.set(chatId, info);
     return info;
-  } catch (e) { return { title: '', username: '', photoUrl: null, redirectLink: null, cachedAt: now }; }
+  } catch (e) {
+    // Remember the failure for 30s so we don't re-wait on a failing getChat for every user.
+    const fallback = { title: (cached && cached.title) || '', username: (cached && cached.username) || '', photoUrl: (cached && cached.photoUrl) || null, redirectLink: (cached && cached.redirectLink) || null, cachedAt: now, failed: true };
+    _channelInfoCache.set(chatId, fallback);
+    return fallback;
+  }
+}
+
+// Short-lived cache of POSITIVE membership results, so a user opening the app repeatedly
+// (and a traffic spike) doesn't fire one Telegram getChatMember per channel per open and
+// run into Telegram's rate limits. Only "joined" is cached — a user who hasn't joined is
+// always re-checked live, so the gate still opens the moment they join.
+const _memberOkCache = new Map(); // `${chatId}:${userId}` -> expiresAt
+const MEMBER_OK_TTL_MS = 60 * 1000;
+async function _getChatMemberStatus(botToken, chatId, userId) {
+  const key = chatId + ':' + userId;
+  const exp = _memberOkCache.get(key);
+  if (exp && exp > Date.now()) return 'member';
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${botToken}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${encodeURIComponent(userId)}`, { signal: AbortSignal.timeout(4000) });
+    const d = await r.json();
+    const status = d && d.result && d.result.status;
+    if (['member','administrator','creator'].includes(status)) {
+      if (_memberOkCache.size > 20000) _memberOkCache.clear();
+      _memberOkCache.set(key, Date.now() + MEMBER_OK_TTL_MS);
+    }
+    return status;
+  } catch (e) { return undefined; } // timeout / network error — same outcome as before (not confirmed as member)
 }
 
 router.post('/force-join/check', async (req, res) => {
@@ -1876,11 +1905,10 @@ router.post('/force-join/check', async (req, res) => {
   const BOT_TOKEN = process.env.BOT_TOKEN;
   if (!BOT_TOKEN) return res.status(500).json({ error: 'BOT_TOKEN not set' });
   const results = await Promise.all(channels.map(async (ch) => {
-    const [memberData, info] = await Promise.all([
-      fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(ch.id)}&user_id=${encodeURIComponent(userId)}`).then(r => r.json()).catch(() => ({})),
+    const [status, info] = await Promise.all([
+      _getChatMemberStatus(BOT_TOKEN, ch.id, userId),
       getChannelInfo(ch.id, BOT_TOKEN),
     ]);
-    const status = memberData.result && memberData.result.status;
     const joined = ['member','administrator','creator'].includes(status);
     return { id: ch.id, name: ch.name !== ('Channel '+(channels.indexOf(ch)+1)) ? ch.name : (info.title||ch.name), link: ch.link||info.redirectLink||null, photoUrl: info.photoUrl || null, joined, status: status||'not_member' };
   }));
