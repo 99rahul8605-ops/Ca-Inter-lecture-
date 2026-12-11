@@ -2317,16 +2317,24 @@ function loadAdsgramSdk(blockId) {
   if (_adsgramSdkPromise) return _adsgramSdkPromise;
   _adsgramBlockId = String(blockId || '57682');
   _adsgramSdkPromise = new Promise(function(resolve) {
+    var settled = false;
+    function done(ok) { if (settled) return; settled = true; resolve(ok); }
     var s = document.createElement('script');
     s.src = 'https://sad.adsgram.ai/js/sad.min.js';
     s.onload = function() {
       try {
         _adsgramController = window.Adsgram.init({blockId: _adsgramBlockId});
-        resolve(true);
-      } catch (e) { console.error('AdsGram init failed:', e); resolve(false); }
+        done(true);
+      } catch (e) { console.error('AdsGram init failed:', e); done(false); }
     };
-    s.onerror = function() { resolve(false); };
+    s.onerror = function() { done(false); };
     document.head.appendChild(s);
+    // Some ISPs (seen on Airtel) silently blackhole ad-CDN requests instead of
+    // sending a clean refusal, so neither onload nor onerror ever fires and
+    // this promise — awaited in init() before the Verifying screen is hidden —
+    // would hang forever, stuck-on-verification for exactly those users.
+    // Same guard pattern as _probeAdBlocker() below.
+    setTimeout(function() { done(false); }, 6000);
   });
   return _adsgramSdkPromise;
 }
@@ -2352,13 +2360,22 @@ function loadMonetagSdk(zoneId) {
   if (_monetagSdkPromise) return _monetagSdkPromise;
   _monetagZoneId = zoneId;
   _monetagSdkPromise = new Promise(function(resolve) {
+    var settled = false;
+    function done(ok) { if (settled) return; settled = true; resolve(ok); }
     var s = document.createElement('script');
     s.src = 'https://libtl.com/sdk.js';
     s.setAttribute('data-zone', zoneId);
     s.setAttribute('data-sdk', 'show_' + zoneId);
-    s.onload = function() { resolve(true); };
-    s.onerror = function() { resolve(false); };
+    s.onload = function() { done(true); };
+    s.onerror = function() { done(false); };
     document.head.appendChild(s);
+    // Same ISP-blackhole guard as loadAdsgramSdk() above — without this,
+    // a provider whose ad-CDN domain is silently dropped by the user's
+    // network (instead of cleanly refused) never fires onload/onerror, and
+    // init() — which awaits this before hiding the Verifying screen — hangs
+    // forever for that user alone. This is the fix for Airtel users getting
+    // stuck on the Verifying/loading screen while everyone else loads fine.
+    setTimeout(function() { done(false); }, 6000);
   });
   return _monetagSdkPromise;
 }
@@ -2513,7 +2530,16 @@ function applyModerationUI() {
 }
 async function checkAdminAccess() {
   try {
-    var config = await (await fetch('/api/config')).json();
+    // Plain fetch() has no built-in timeout, and this call sits early in the
+    // init() chain before the Verifying screen is hidden — guard it the same
+    // way apiFetch() guards every other server call, so a stalled connection
+    // on a bad network can't leave every user staring at Verifying forever.
+    var _cfgCtl = new AbortController();
+    var _cfgTimer = setTimeout(function(){ _cfgCtl.abort(); }, 15000);
+    var config;
+    try {
+      config = await (await fetch('/api/config', { signal: _cfgCtl.signal })).json();
+    } finally { clearTimeout(_cfgTimer); }
     if (config.botUsername) window._botUsername = config.botUsername;
     if (config.upiId) window._upiId = config.upiId;
     if (config.upiName) window._upiName = config.upiName;
@@ -2533,8 +2559,13 @@ async function checkAdminAccess() {
 
     // Role state comes from a signed Telegram initData check on the server.
     // Never trust a client-side UID comparison for delegated admins.
-    var roleRes = await fetch('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' } });
-    var role = await roleRes.json();
+    var _roleCtl = new AbortController();
+    var _roleTimer = setTimeout(function(){ _roleCtl.abort(); }, 15000);
+    var role;
+    try {
+      var roleRes = await fetch('/api/admin/me', { headers: { 'x-tg-init-data': tg ? tg.initData : '' }, signal: _roleCtl.signal });
+      role = await roleRes.json();
+    } finally { clearTimeout(_roleTimer); }
     isOwner = !!role.isOwner;
     isAdmin = !!role.isAdmin;
     adminPermissions = Array.isArray(role.permissions) ? role.permissions : [];
