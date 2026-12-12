@@ -1605,6 +1605,18 @@ async function confirmGiveawayInviteOnFirstWatch(userId) {
 // never auto-bans a user.
 const DEVICE_CORRELATION_WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const DEVICE_RETENTION_MS = 45 * 24 * 60 * 60 * 1000; // prune buffer
+// Mobile-data carriers (Vi, Jio, Airtel, ...) sit behind CGNAT: thousands of
+// unrelated phones share one public IP. We have no external ASN/geo-IP lookup
+// available in this environment, so instead of naming specific carriers we
+// use a carrier-agnostic signal: if an IP has already accumulated this many
+// DISTINCT Telegram users within the correlation window, it's almost
+// certainly a shared/carrier IP rather than one person's two accounts, so we
+// stop treating new arrivals on it as IP-match evidence at all (no alert,
+// and it can no longer "promote" a browser-fingerprint match to medium
+// confidence either). Device-ID and browser-fingerprint matching are
+// unaffected — this only quiets the already-low-confidence, already-never-
+// auto-banning IP signal.
+const SHARED_IP_DISTINCT_USER_THRESHOLD = 4;
 
 function checkMultiAccount(userId, deviceId, browserFingerprint, ip, fromUser) {
   try {
@@ -1642,11 +1654,16 @@ function checkMultiAccount(userId, deviceId, browserFingerprint, ip, fromUser) {
     const browserCluster = browserFingerprint ? nonAdminOnly(db.deviceSighting.distinctUsersForBrowserFingerprint(browserFingerprint, DEVICE_CORRELATION_WINDOW_MS)) : [];
     const ipCluster = ip ? nonAdminOnly(db.deviceSighting.distinctUsersForIp(ip, DEVICE_CORRELATION_WINDOW_MS)) : [];
 
+    // CGNAT guard: once an IP has this many distinct users behind it, it's a
+    // shared/carrier IP (Vi, Jio, Airtel mobile data, campus Wi-Fi, ...), not
+    // one person juggling accounts — so it stops counting as IP evidence.
+    const ipIsShared = ipCluster.length >= SHARED_IP_DISTINCT_USER_THRESHOLD;
+
     const deviceAccounts = wasNewToDevice && deviceCluster.length >= 2 ? deviceCluster : null;
-    const ipAccounts = wasNewToIp && ipCluster.length >= 2 ? ipCluster : null;
+    const ipAccounts = (wasNewToIp && !ipIsShared && ipCluster.length >= 2) ? ipCluster : null;
 
     let browserAccounts = null;
-    if (wasNewToBrowser && browserCluster.length >= 2 && ipCluster.length >= 2) {
+    if (wasNewToBrowser && browserCluster.length >= 2 && !ipIsShared && ipCluster.length >= 2) {
       const ipIds = new Set(ipCluster.map(r => String(r.userId)));
       const overlap = browserCluster.filter(r => ipIds.has(String(r.userId)));
       if (overlap.length >= 2) browserAccounts = overlap;
@@ -2097,3 +2114,4 @@ module.exports.hasAdminPower = hasAdminPower;
 module.exports.isAnyAdmin = isAnyAdmin;
 module.exports.ADMIN_POWER_DEFS = ADMIN_POWER_DEFS;
 module.exports.buildStatsSnapshot = buildStatsSnapshot;
+module.exports.SHARED_IP_DISTINCT_USER_THRESHOLD = SHARED_IP_DISTINCT_USER_THRESHOLD;
