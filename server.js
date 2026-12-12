@@ -3299,7 +3299,16 @@ async function startBot() {
       };
       for (const id of deviceIds) addMatches(db.deviceSighting.distinctUsersForFingerprint(id, WINDOW_MS), 'device');
       for (const fp of browserFps) addMatches(db.deviceSighting.distinctUsersForBrowserFingerprint(fp, WINDOW_MS), 'browser');
-      for (const ip of ips) addMatches(db.deviceSighting.distinctUsersForIp(ip, WINDOW_MS), 'ip');
+      // Same CGNAT guard as the live multi-account alert (routes/course.js):
+      // an IP shared by many distinct users is a carrier/shared-Wi-Fi IP, not
+      // evidence linking this user to anyone, so /info stays usable even for
+      // Vi/Jio/Airtel mobile-data users instead of listing hundreds of
+      // unrelated "matches".
+      for (const ip of ips) {
+        const rowsForIp = db.deviceSighting.distinctUsersForIp(ip, WINDOW_MS);
+        if (rowsForIp.length >= courseRoutes.SHARED_IP_DISTINCT_USER_THRESHOLD) continue;
+        addMatches(rowsForIp, 'ip');
+      }
 
       const fmtDate = (v) => v ? formatIST(new Date(Number(v))) : '—';
       const short = (v) => {
